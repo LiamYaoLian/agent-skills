@@ -41,10 +41,10 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **Growth:** 10× peak traffic (100k clicks/s), and years of raw clicks and rollups, without a redesign.
 
 ## 4. API
-| Endpoint | FR | Notes |
-|---|---|---|
-| `GET /click-redirect?token=<click_token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, target_url, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An expired token is redirected but not counted; a bad signature gets 400, because its URL can't be trusted. |
-| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&timezone` | FR2 | `timezone` is an IANA name (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's. Own ads only. Returns `{buckets:[{bucket_start, clicks, final}], stale}`: `final` means reconciled, `stale` means served from cache because ClickHouse timed out. Paginated past 10k buckets; 400 if the range is too long for the granularity. |
+- **FR1** `GET /click-redirect?token=<HMAC-signed {impression_id, ad_id, target_url, issued_at}> -> 302 Location: target_url`
+  - Expired token: redirected, not counted. Bad signature: 400, since its URL can't be trusted.
+- **FR2** `GET /ads/{ad_id}/metrics?from&to&granularity=1m|1h|1d&timezone=America/New_York -> {buckets:[{bucket_start, clicks, final // reconciled}], stale // served from cache because ClickHouse timed out}`
+  - Own ads only; `timezone` defaults to the account's. Paginated past 10k buckets; 400 if the range is too long for the granularity.
 
 ## 5. Database Schema
 | Store / table | Fields |
