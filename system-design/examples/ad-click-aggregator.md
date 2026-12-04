@@ -103,7 +103,7 @@ flowchart LR
 **Raw-log pipeline** (feeds reconciliation)
 1. Kafka Connect runs up to 64 sink tasks, one per Kafka partition at most (each partition is read by a single task, so extra tasks would sit idle). Each task buffers clicks per partition and per hour folder. The folder comes from `received_at`, so a late click lands in its own hour.
 2. A file closes after 5 min of record time (`rotate.interval.ms`) or 400k records (~120 MB raw, `flush.size`), whichever comes first, and is uploaded as Parquet.
-3. Kafka offsets are committed only after the upload. File names are `clicks+<partition>+<start offset>.parquet`, so a replay after a crash rewrites the same files: no loss and no duplicates. Wall-clock rotation (`rotate.schedule.interval.ms`) is not used, because it would make the files differ on replay.
+3. Kafka offsets are committed only after the upload. File names are `clicks+<partition>+<start offset>.parquet`, so a replay after a crash rewrites the same files: no loss and no duplicates. Files are never cut by wall-clock time (`rotate.schedule.interval.ms`): a replay runs at another time and speed, so it would cut at different offsets, and a file from the first run whose start offset the replay never reproduces would stay in S3 and duplicate records.
 4. An hourly Spark job compacts each hour folder into ~128 MB files.
 
 ## 8. Deep Dive
