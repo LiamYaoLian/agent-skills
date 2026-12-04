@@ -127,16 +127,10 @@ The Click and Query Services are stateless and scale out, Kafka takes only 30 MB
 | **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. Spark isn't needed: a run reads well under 1 TB. |
 
 ### Availability (redirect 99.99%, query 99.9%)
-Redirects depend only on the Click Service and Kafka; queries on the Query Service, ClickHouse, Postgres and Redis.
-
-| Issue | Resolution | Tradeoff / why |
-|---|---|---|
-| **Click Service host or AZ fails** | Stateless, multi-AZ behind the load balancer. | Each AZ needs spare capacity to absorb the loss of another. |
-| **Kafka broker or AZ fails** | Multi-AZ; a write must reach 2 of 3 replicas. | Each produce waits for a second replica, a few ms on the redirect path. |
-| **Full Kafka outage** | No fallback, since Kafka is assumed highly available. Redirects still work; clicks unsent after the 5-min retry are dropped, unbilled and paged on (see Fault tolerance). | A local spool would be costly for a rare event, and undercounting favors advertisers. |
-| **Postgres failover (~1–2 min)** | Managed Multi-AZ (~99.95%), and the Query Service caches ad ownership for 5 min. | An ownership change takes up to 5 min to apply. |
-| **ClickHouse replica down or slow** | 2 replicas per shard. On an error or a timeout (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none. | Advertisers may see numbers up to an hour old, but flagged as stale. |
-| **Redis down** | Queries go straight to ClickHouse. | No stale fallback until Redis is back. |
+- **Kafka is assumed highly available** (multi-AZ; a write must reach 2 of 3 replicas), with no fallback. In a full outage redirects still work, and clicks unsent after the 5-min retry are dropped and unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
+- **Postgres is assumed highly available** (managed Multi-AZ, ~99.95%). Only queries use it, and the 5-min ownership cache rides out a 1–2 min failover. The cost: an ownership change takes up to 5 min to apply.
+- **Click Service:** stateless, multi-AZ behind the load balancer.
+- **ClickHouse:** 2 replicas per shard. On an error or a timeout (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Fault tolerance (exactly-once counting)
 - **Why dedup in Flink, not ClickHouse:** ClickHouse removes duplicates only when it merges parts, so exact counts would need `FINAL` or `uniqExact` over raw clicks on every query.
