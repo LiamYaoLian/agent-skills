@@ -36,7 +36,7 @@ Only the starting numbers the design builds on, stated as assumptions, in these 
 No derived math here: do estimates (storage, bandwidth, memory, shard counts) in the deep dive, where they justify a decision. For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
 
 ## 4. API
-One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
+One line per endpoint, mapped to its FR, as `METHOD /path?params -> response`: give a parameter an example value when that explains it (`timezone=America/New_York`), and explain a response field a reader may not get with a short `// comment` inline (`final // reconciled`). Pagination goes in the line too (`&cursor -> {items, next_cursor}` or `&page`), with a few words below on why that kind (e.g. cursor, not page number: pages don't shift when new rows arrive, and each page seeks instead of skipping rows). Below it, only other notable behavior in a few words: auth, idempotency key, error codes.
 
 ## 5. Database Schema
 One table with a row per store and entity, named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Storage settings (partitioning, TTL) follow the fields.
