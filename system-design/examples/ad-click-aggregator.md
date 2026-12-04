@@ -47,10 +47,10 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&timezone` | FR2 | `timezone` is an IANA name (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's. Own ads only. Returns `{buckets:[{bucket_start, clicks, final}], stale}`: `final` means reconciled, `stale` means served from cache because ClickHouse timed out. Paginated past 10k buckets; 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
-- **Postgres** holds ad metadata: small and relational. The Query Service checks ad ownership in it; ad serving reads `target_url` from it to sign tokens.
-- **Kafka** is the durable click buffer, retained 7 days for replay.
-- **S3 (Parquet, a columnar file format)** holds the raw click log, the source of truth for reconciliation.
-- **ClickHouse** holds the aggregates: fast time-range scans, and idempotent upserts (ReplacingMergeTree: of the rows with the same key, the one with the highest `version` wins).
+- **Postgres** holds ad metadata: small and relational.
+- **Kafka** buffers clicks durably, 7 days for replay.
+- **S3** holds the raw click log as Parquet (a columnar file format): cheap, and the source of truth.
+- **ClickHouse** holds the aggregates: fast time-range scans.
 
 | Store / table | Fields | Key |
 |---|---|---|
@@ -61,7 +61,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, hour_ts / day_ts, clicks, version | rebuilt after reconciliation (aggregation step 4); kept for years |
 | ClickHouse `reconciled_hours` | hour_ts | hours are reconciled in order, so max(hour_ts) is the watermark |
 
-**version:** Flink writes its emit time in ms; reconciliation writes its run time + 2^62. A reconciled row always wins, even over a later Kafka replay.
+**version:** ClickHouse tables are ReplacingMergeTree (of the rows with the same key, the one with the highest version wins). Flink writes its emit time in ms; reconciliation writes its run time + 2^62. A reconciled row always wins, even over a later Kafka replay.
 
 ## 6. High-Level Architecture
 ```mermaid
