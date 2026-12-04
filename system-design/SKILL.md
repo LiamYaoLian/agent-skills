@@ -5,7 +5,7 @@ description: Write a concise system design doc (requirements, constraints, API, 
 
 # System Design Doc
 
-Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on.
+Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on. Name endpoints, parameters, fields, tables and topics so they read without explanation (`GET /click-redirect?token=…`, not `GET /c?t=…`; `timezone`, not `tz`). If a clear name isn't enough, gloss a term a reader may not know (e.g. watermark) in a few words in parentheses the first time it appears; don't explain it again later.
 
 ## 1. Functional Requirements
 Numbered list (FR1, FR2, …) of what users can do. Core features only; put anything else under "Out of scope".
@@ -43,5 +43,5 @@ For each FR: the API call that starts it, then the request path as numbered step
 
 ## 8. Deep Dive
 One subsection per always-required item (for consistency vs. availability: how each operation gets its consistency level), one for scalability (using the section 3 numbers), then one per requirement picked in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
-- **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
+- **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair). For every failure that doesn't recover on its own, say how you find out: the metric and the alert threshold (e.g. page when dropped events > 0 for 1 min, warn when consumer lag > 5 min). You may assume highly available infrastructure (e.g. multi-AZ Kafka, a managed database) stays up, but state the assumption and what breaks if it doesn't in one line; design a fallback only when that loss is costly and the fallback cheap.
 - **Scaling bottlenecks** (only under scalability; performance covers just the latency budget of a single request): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas). Follow a hot key through every tier it can reach (CDN, local cache, shared cache, DB partition) and check each one holds when the tier above it fails or goes cold (outage, mass expiry, restart); a single DB key can't be split, so bound its read load with the tiers above and spread hot writes yourself (sharded counters, async aggregation).
