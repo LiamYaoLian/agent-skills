@@ -20,7 +20,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Requirement | Target |
 |---|---|
 | **Availability** | Redirect 99.99%; metrics query 99.9% |
-| **Fault tolerance** | Every accepted click is counted **exactly once**, despite crashes and retries. |
+| **Fault tolerance** | Every click Kafka acknowledged is counted **exactly once**, despite crashes and retries. |
 | **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
 
 **Not prioritized:**
@@ -124,7 +124,7 @@ flowchart LR
 - **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
-- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage.
+- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and each producer's in-memory buffer (`buffer.memory`, 32 MB by default) holds ~9 minutes of clicks (at ~200 clicks/s per host across ~50 hosts). Clicks after that are lost and go unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
 - **Postgres down:** the local cache keeps serving, since target URLs rarely change. A cache miss while Postgres is down returns 503. This is rare, because hot ads are always cached.
 - **Click Service:** stateless, multi-AZ behind the load balancer.
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
