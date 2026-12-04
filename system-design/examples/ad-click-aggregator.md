@@ -41,7 +41,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 
 ## 4. API
 | Endpoint | FR | Notes |
-|---|---|
+|---|---|---|
 | `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An invalid or expired token is still redirected but not counted. |
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
@@ -52,7 +52,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **ClickHouse** holds the aggregates. Time-range scans and rollups are fast, and upserts are idempotent (ReplacingMergeTree).
 
 | Store / table | Fields | Key |
-|---|---|
+|---|---|---|
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
 | Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id for hot ads |
 | S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour |
@@ -134,7 +134,7 @@ flowchart LR
 
 ### Fault tolerance (exactly-once counting)
 | Failure | Effect without handling | Handling |
-|---|---|
+|---|---|---|
 | Producer retry after a lost ack | Duplicate event | Idempotent producer, plus Flink dedup by impression_id |
 | User clicks twice, or retries after a slow redirect | Duplicate event | Same impression_id, deduped |
 | Click Service crash after the Kafka ack, before the 302 | User retries | The retry is deduped |
