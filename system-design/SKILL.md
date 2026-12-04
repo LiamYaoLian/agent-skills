@@ -1,6 +1,6 @@
 ---
 name: system-design
-description: Write a concise system design doc (requirements, constraints, schema, architecture diagram, request flows, deep dive on failure modes and scaling). Use when the user asks to design a system, write a design doc, or prepare a system design interview answer.
+description: Write a concise system design doc (requirements, constraints, schema, architecture diagram, request flows, deep dive into how each chosen non-functional requirement is met). Use when the user asks to design a system, write a design doc, or prepare a system design interview answer.
 ---
 
 # System Design Doc
@@ -28,7 +28,6 @@ A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and s
 For each FR: the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
 
 ## 7. Deep Dive
-For each chosen non-functional requirement, explain how the design meets it. Cover:
-- **Failure modes**: race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
-- **Scaling bottlenecks**: the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
-- Tradeoffs you made and what you gave up.
+One subsection per non-functional requirement chosen in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
+- **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
+- **Scaling bottlenecks** (e.g. under scalability, latency, low cost): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
