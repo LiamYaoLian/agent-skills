@@ -119,10 +119,8 @@ flowchart LR
 - **Ad metadata: Postgres, not a NoSQL store.** It is small and relational (ads belong to advertisers), with no scale that needs NoSQL.
 
 ### Availability (redirect 99.99%, query 99.9%)
-- **Kafka is assumed highly available** (multi-AZ; a write must reach 2 of 3 replicas), with no fallback. In a full outage redirects still work, and clicks unsent after the 5-min retry are dropped and unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
-- **Postgres is assumed highly available** (managed Multi-AZ, ~99.95%). Only queries use it, and the 5-min ownership cache rides out a 1–2 min failover. The cost: an ownership change takes up to 5 min to apply.
-- **Click Service:** stateless, multi-AZ behind the load balancer.
-- **ClickHouse:** 2 replicas per shard. On an error or a timeout (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
+- **Kafka has no fallback.** It is assumed highly available (multi-AZ; a write must reach 2 of 3 replicas). In a full outage redirects still work, but clicks unsent after the 5-min retry are dropped and unbilled. Accepted, because it is rare and undercounting favors advertisers.
+- **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Fault tolerance (exactly-once counting)
 | Failure | Effect | Handling |
