@@ -39,7 +39,7 @@ No derived math here: do estimates (storage, bandwidth, memory, shard counts) in
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
 
 ## 5. Database Schema
-One table with a row per entity: its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Storage settings (partitioning, TTL) follow the fields.
+One table with a row per store and entity, named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Storage settings (partitioning, TTL) follow the fields.
 
 ## 6. High-Level Architecture
 A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores, each node labeled with what it does in a few words. No list describing the components: section 7 explains them.
