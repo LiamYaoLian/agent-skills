@@ -32,7 +32,7 @@ Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, 
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
 
 ## 5. Database Schema
-Choice of store(s) and why, in one line each. Then one table per entity: fields, types, primary key, indexes, partition/shard key.
+For each store: one sentence on SQL vs NoSQL for this data, and if NoSQL, one sentence on why this one over other NoSQL options (e.g. DynamoDB vs Cassandra vs Redis). Then one table per entity: fields, types, primary key, indexes, partition/shard key.
 
 ## 6. High-Level Architecture
 A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does.
