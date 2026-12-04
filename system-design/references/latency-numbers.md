@@ -5,10 +5,21 @@ Use for latency targets and back-of-envelope math. Remember orders of magnitude 
 ## Setting a latency target
 1. Start from the user's or caller's budget (perception thresholds below, or the caller's timeout).
 2. Subtract what you don't control (client ↔ edge network).
-3. Add up the critical path from the tables below, using p99 values, and check it fits.
+3. Add up the critical path from the tables below and check it fits. A sum of per-component p99s is a safe upper bound, not the end-to-end p99: percentiles don't add, so measure end to end.
 4. Say what one level stricter would cost.
 
 Fan-out amplifies tail latency: with 100 backends each slow 1% of the time, 1 − 0.99¹⁰⁰ ≈ 63% of requests hit at least one slow one.
+
+## Choosing a percentile
+| Where | Percentile | Why |
+|---|---|---|
+| Client-side (browser/app real-user monitoring) | p95 | Devices and networks vary widely, and that tail is outside your control |
+| User-facing endpoint, called once per action, low to moderate traffic | p95 | Each user hits it once; p99 has too few samples to be stable |
+| Backend or internal service with high QPS, or called many times per user action | p99 | Called N times, a user hits its p99 with probability 1 − 0.99ᴺ (~40% at N = 50) |
+| Shared infrastructure (DB, cache, KV) with large fan-out, or a hard deadline (ad auctions, trading) | p99.9 | Fan-out above it amplifies its tail; past a deadline a slow response is a failure |
+| Timeouts | from the dependency's p99.9 | A timeout at p95 kills 5% of healthy requests |
+
+Two checks: a percentile needs enough samples per window (~1,000 for p99, ~10,000 for p99.9), and the more often one user action calls a component, the higher its percentile should be.
 
 ## Hardware
 | Operation | Latency |
