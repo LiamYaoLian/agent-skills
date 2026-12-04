@@ -19,9 +19,9 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Availability** | Redirect 99.99%; metrics query 99.9% |
 | **Fault tolerance** | Every click Kafka acknowledged is counted **exactly once**, despite crashes and retries. |
 | **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
+| **Availability** | Redirect 99.99%; metrics query 99.9% |
 
 **Not prioritized:**
 - **Durability:** covered under fault tolerance; Kafka keeps 3 replicas, and the raw log in S3 is the source of truth.
@@ -47,16 +47,11 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&timezone` | FR2 | `timezone` is an IANA name (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's. Own ads only. Returns `{buckets:[{bucket_start, clicks, final}], stale}`: `final` means reconciled, `stale` means served from cache because ClickHouse timed out. Paginated past 10k buckets; 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
-- **Postgres** holds ad metadata: small and relational.
-- **Kafka** buffers clicks durably, 7 days for replay.
-- **S3** holds the raw click log as Parquet (a columnar file format): cheap, and the source of truth.
-- **ClickHouse** holds the aggregates: fast time-range scans.
-
 | Store / table | Fields |
 |---|---|
 | Postgres `ads` | ad_id (PK), advertiser_id (index), campaign_id, target_url, status |
 | Kafka `clicks` | impression_id (partition key; why: Scalability), ad_id, received_at (server time, UTC), ip, user_agent |
-| S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset. One folder per date and hour (`date=2026-12-04/hour=13/`) |
+| S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset, as Parquet (a columnar file format). One folder per date and hour (`date=2026-12-04/hour=13/`) |
 | ClickHouse `ad_clicks_1m` | ad_id + minute_ts (sort key; minute_ts is the start of the UTC minute), clicks, version. Partitioned by day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id + hour_ts / day_ts (sort key), clicks, version. Rebuilt after reconciliation (aggregation step 4); kept for years |
 | ClickHouse `reconciled_hours` | hour_ts (sort key). Hours are reconciled in order, so max(hour_ts) is the watermark |
@@ -118,10 +113,6 @@ flowchart LR
 - **Query cache: Redis, not ClickHouse's query cache.** ClickHouse's is per server and gone when ClickHouse is down, exactly when the stale fallback needs it.
 - **Ad metadata: Postgres, not a NoSQL store.** It is small and relational (ads belong to advertisers), with no scale that needs NoSQL.
 
-### Availability (redirect 99.99%, query 99.9%)
-- **Kafka has no fallback.** It is assumed highly available (multi-AZ; a write must reach 2 of 3 replicas). In a full outage redirects still work, but clicks unsent after the 5-min retry are dropped and unbilled. Accepted, because it is rare and undercounting favors advertisers.
-- **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
-
 ### Fault tolerance (exactly-once counting)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
@@ -138,11 +129,18 @@ flowchart LR
 The backstop for every row is the recount from S3: if the stream has any bug, counts still converge to the raw log.
 
 ### Correctness (counting rules with no failures)
-- **One click per impression:** impression_ids come from signed tokens, so clients can't invent them, and the 24 h dedup matches the token's lifetime. Flink and reconciliation keep the same click (aggregation step 1), so they differ only on a bug.
-- **Server event time:** buckets use `received_at` from NTP-synced Click Services, so client clocks can't move a click between buckets.
-- **UTC storage:** buckets are stored in UTC; timezones are applied at query time (FR2 step 3).
-- **Invalid tokens:** expired and badly signed tokens go to a separate topic for fraud analysis.
-- **URL changes** apply to impressions served afterward; older tokens (≤ 24 h) keep the URL the user saw.
+| Issue | Resolution | Not chosen, and why |
+|---|---|---|
+| **Invented or repeated impressions** inflate counts. | impression_ids come from signed tokens, and Flink dedups for 24 h, the token's lifetime. | Dedup by IP and ad: many users share one IP behind NAT, and one user's IP changes. |
+| **Flink and reconciliation pick different clicks** of one impression, so they disagree without a bug. | Both keep the lowest-offset click (aggregation step 1). | Keep the earliest `received_at`: Flink would have to buffer each impression's clicks to know which came first. |
+| **Which minute a click counts in.** | `received_at` from the NTP-synced Click Service. | The client's timestamp: a skewed or tampered clock moves clicks into other buckets. |
+| **Advertisers' timezones** set where hours and days start. | Buckets are stored in UTC; timezones are applied at query time (FR2 step 3). | Rollups per timezone: one copy for every timezone in use. |
+| **Expired or badly signed tokens.** | Not counted; sent to a separate topic for fraud analysis. | Drop them: fraud analysis loses its signal. |
+| **Target URL changes** while tokens are live. | It applies to impressions served afterward; older tokens (≤ 24 h) keep the URL the user saw. | Look up the current URL on each redirect: a lookup on the redirect path, and a page other than the ad the user saw. |
+
+### Availability (redirect 99.99%, query 99.9%)
+- **Kafka has no fallback.** It is assumed highly available (multi-AZ; a write must reach 2 of 3 replicas). In a full outage redirects still work, but clicks unsent after the 5-min retry are dropped and unbilled. Accepted, because it is rare and undercounting favors advertisers.
+- **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Performance
 - **Redirect (p99 < 50 ms):** the target URL is in the token, so the redirect needs no lookup, and the wait for Kafka's ack is capped at its p99.9 (~20 ms), so a slow broker can't stall users.
