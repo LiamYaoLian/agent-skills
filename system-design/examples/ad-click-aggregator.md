@@ -80,11 +80,6 @@ flowchart LR
   QS --> CH
   QS --> PG[(Postgres ads)]
 ```
-- **Click Service:** stateless. Verifies the token, sends the click to Kafka, and redirects to the URL inside the token.
-- **Flink:** dedups by impression_id, then counts clicks per ad in 1-minute event-time windows (by when the click happened, not when it was processed).
-- **Kafka Connect S3 sink:** batches raw clicks into Parquet files.
-- **Reconciliation:** hourly and nightly SQL in ClickHouse that recounts from the S3 files (`s3()` table function) and corrects the aggregates, making them final. It is a separate implementation from Flink, so a stream bug shows up as a mismatch.
-- **Query Service:** checks ownership, picks the table, and caches results in Redis.
 
 ## 7. How Each Functional Requirement Works
 **FR1 Click and redirect** (`GET /click-redirect?token=…`)
@@ -101,9 +96,9 @@ flowchart LR
 
 **Aggregation pipeline** (keeps FR2 fresh)
 1. Flink keys by impression_id and keeps the first click per impression (24 h state). One impression's clicks share a Kafka partition and arrive in offset order, so this is the lowest-offset click.
-2. It counts in 1-minute event-time windows, in two stages so a hot ad isn't one hot key: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. The watermark (the point after which a window counts as complete) trails by 30 s; events up to 5 min late still update their window, and later ones are left to reconciliation.
+2. It counts in 1-minute event-time windows (by when the click happened, not when it was processed), in two stages so a hot ad isn't one hot key: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. The watermark (the point after which a window counts as complete) trails by 30 s; events up to 5 min late still update their window, and later ones are left to reconciliation.
 3. Each window emits its **full total** for (ad_id, minute), upserted into ClickHouse in batches: one INSERT every 5 s or 50k rows.
-4. Reconciliation recounts hour H at ~H+1:15: clicks received in H reach Kafka by H+1:05 (the producer's 5-min retry limit) and are in S3 within one more 5-min file. It keeps the lowest-offset click per impression (Flink's rule), overwrites buckets that differ, and alerts if the difference is above 0.1%. It then rebuilds hour H in `_1h` with `INSERT … SELECT sum(clicks) … FROM ad_clicks_1m FINAL` and records H in `reconciled_hours`. The nightly run rechecks the whole previous day and rebuilds `_1d`. Rollups are not materialized views, because a view would add every upsert again.
+4. Reconciliation is SQL in ClickHouse that reads the S3 files (`s3()` table function); as a separate implementation from Flink, it turns a stream bug into a mismatch. It recounts hour H at ~H+1:15, since clicks received in H reach Kafka by H+1:05 (the producer's 5-min retry limit) and land in S3 within one more 5-min file. It keeps the lowest-offset click per impression (Flink's rule), overwrites buckets that differ, and alerts if the difference is above 0.1%. It then rebuilds hour H in `_1h` with `INSERT … SELECT sum(clicks) … FROM ad_clicks_1m FINAL` and records H in `reconciled_hours`. The nightly run rechecks the whole previous day and rebuilds `_1d`. Rollups are not materialized views, because a view would add every upsert again.
 
 **Raw-log pipeline** (feeds reconciliation)
 1. Up to 64 sink tasks (one per Kafka partition) buffer clicks per hour folder, chosen by `received_at`.
