@@ -17,7 +17,7 @@ Always required (never "not prioritized"):
 
 Scalability is always covered too, but its growth target goes in section 3 and its analysis in the deep dive.
 
-Then pick only the 1–3 others that matter most for this system. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
+Then pick only the 1–3 others that matter most for this system, most important first; the deep dive follows the same order. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
 Candidates: availability, correctness, fault tolerance, durability, audit, security, fairness, low cost. The ones that overlap:
 - **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
 - **Fault tolerance**: results stay right when components fail (partial failures, no double-apply, no lost work). Pick it over availability when a wrong result is worse than downtime.
@@ -39,7 +39,7 @@ No derived math here: do estimates (storage, bandwidth, memory, shard counts) in
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
 
 ## 5. Database Schema
-Choice of store(s) and why, in one line each. Then one table with a row per entity: its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Storage settings (partitioning, TTL) follow the fields.
+One table with a row per store and entity, named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Storage settings (partitioning, TTL) follow the fields.
 
 ## 6. High-Level Architecture
 A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores, each node labeled with what it does in a few words. No list describing the components: section 7 explains them.
