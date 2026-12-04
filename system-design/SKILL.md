@@ -1,6 +1,6 @@
 ---
 name: system-design
-description: Write a concise system design doc (requirements, constraints, schema, architecture diagram, request flows, deep dive into how each chosen non-functional requirement is met). Use when the user asks to design a system, write a design doc, or prepare a system design interview answer.
+description: Write a concise system design doc (requirements, constraints, API, schema, architecture diagram, request flows, deep dive into how each chosen non-functional requirement is met). Use when the user asks to design a system, write a design doc, or prepare a system design interview answer.
 ---
 
 # System Design Doc
@@ -18,16 +18,19 @@ End with: **Not prioritized:** the candidates you didn't pick, each with a few w
 ## 3. Constraints
 Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, and fixed limits (budget, existing tech, regulations, third-party SLAs).
 
-## 4. Database Schema
+## 4. API
+One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
+
+## 5. Database Schema
 Choice of store(s) and why, in one line each. Then one table per entity: fields, types, primary key, indexes, partition/shard key.
 
-## 5. High-Level Architecture
+## 6. High-Level Architecture
 A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does.
 
-## 6. How Each Functional Requirement Works
-For each FR: the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
+## 7. How Each Functional Requirement Works
+For each FR: the API call that starts it, then the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
 
-## 7. Deep Dive
+## 8. Deep Dive
 One subsection per non-functional requirement chosen in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
 - **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
 - **Scaling bottlenecks** (e.g. under scalability, latency, low cost): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
