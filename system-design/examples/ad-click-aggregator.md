@@ -66,7 +66,8 @@ flowchart LR
   CS --> K[(Kafka clicks)]
   K --> F[Flink<br/>dedup + 1-min windows]
   F --> CH[(ClickHouse<br/>1m / 1h / 1d)]
-  K --> S3[(S3 raw log)]
+  K --> KC[Kafka Connect S3 sink<br/>batched Parquet files]
+  KC --> S3[(S3 raw log)]
   S3 --> B[Spark reconciliation<br/>hourly + nightly]
   B --> CH
   A[Advertiser] --> QS[Query Service]
@@ -76,6 +77,7 @@ flowchart LR
 ```
 - **Click Service:** stateless, with no database. Verifies the token, logs the click, and redirects to the URL inside the token.
 - **Flink:** dedups by impression_id, then counts clicks in 1-minute event-time windows (bucketed by when the click happened, not when it was processed).
+- **Kafka Connect S3 sink:** batches raw clicks into Parquet files in S3 (see the raw-log pipeline below).
 - **Spark:** recomputes counts from S3 and corrects ClickHouse, which turns provisional counts final.
 - **Query Service:** checks authorization, picks the rollup table, and caches recent results for 30 s.
 
@@ -89,14 +91,20 @@ flowchart LR
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
 1. The Query Service checks that the ad belongs to the caller.
 2. It picks the table: `1m` for ranges up to 90 days, otherwise `1h` or `1d`. For a timezone offset that isn't a whole hour, day buckets are built from `1h` (or from `1m` for 30/45-minute offsets).
-3. It runs `SELECT minute_ts, clicks … WHERE ad_id = ? AND minute_ts BETWEEN …` (or `hour_ts` / `day_ts`), a single range scan on the sort key.
+3. It runs `SELECT minute_ts, clicks FROM ad_clicks_1m FINAL WHERE ad_id = ? AND minute_ts BETWEEN …` (or `hour_ts` / `day_ts`). `FINAL` keeps only the newest version of each (ad_id, minute) row, since a replaced row can linger until a background merge; on one ad's pre-aggregated rows it is cheap. This is a single range scan on the sort key.
 4. It returns the buckets, with `final=false` for minutes not yet reconciled.
 
 **Aggregation pipeline** (keeps FR2 fresh)
 1. Flink keys by impression_id and drops any impression already seen (keyed state with a 24 h TTL).
 2. It keys by ad_id and counts in 1-minute tumbling **event-time** windows. The watermark (the point after which a window counts as complete) trails by 30 s, and events up to 5 minutes late are still accepted.
-3. Each window emits the **full total** for (ad_id, minute), which is upserted into ClickHouse. Events later than 5 minutes go to S3 and are picked up by reconciliation.
-4. Spark recomputes from S3 hourly for recent data and nightly for the full previous day. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
+3. Each window emits the **full total** for (ad_id, minute), which is upserted into ClickHouse. Events later than 5 minutes are dropped from the stream; the S3 sink has them anyway, so reconciliation counts them.
+4. Spark recomputes from S3 hourly for recent data and nightly for the full previous day. Hour H is recomputed at about H+1:15, once the sink's committed offsets show every click up to H+1:05 (5 min lateness plus 5 min file rotation) is in S3. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
+
+**Raw-log pipeline** (feeds reconciliation)
+1. Kafka Connect S3 sink tasks (at most one per Kafka partition) buffer clicks per partition and per hour folder. The folder comes from `received_at`, so a late click lands in its own hour.
+2. A file closes after 5 min of record time (`rotate.interval.ms`) or 400k records (~120 MB raw, `flush.size`), whichever comes first, and is uploaded as Parquet.
+3. Kafka offsets are committed only after the upload. File names are `clicks+<partition>+<start offset>.parquet`, so a replay after a crash rewrites the same files: no loss and no duplicates. Wall-clock rotation (`rotate.schedule.interval.ms`) is not used, because it would make the files differ on replay.
+4. An hourly Spark job compacts each hour folder into ~128 MB files.
 
 ## 8. Deep Dive
 
@@ -122,6 +130,11 @@ flowchart LR
   - **Query:** the Redis cache absorbs dashboard traffic for a popular ad.
 - **Bottleneck 2: catching up after Flink stops.** While Flink is down, Kafka keeps filling. When Flink restarts, it must process the backlog and keep up with new clicks at the same time. Provisioning it at 3× peak throughput clears a 10-minute outage in about 5 minutes. With 7 days of Kafka retention, no outage loses data.
 - **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
+- **Bottleneck 4: writing the raw log to S3.** Batching removes the per-click cost: one PUT per click would be 200M PUTs/day (~$1,000/day) and over S3's ~3,500 PUT/s per prefix at peak. With batching:
+  - **Request rate:** time rotation gives ~64 × 12 ≈ 770 files/hour, far under S3's limits, and stays the same at 10× because files just get bigger.
+  - **Sink memory:** an open file buffers up to 5 min or 400k records. At 10× that is ~120 MB raw per open file, and near an hour boundary a partition has two open (current and previous hour), so ≤ ~15 GB across the Connect cluster. `flush.size` is what caps it.
+  - **Throughput:** 10× is 30 MB/s raw, mostly Parquet-encoding CPU; tasks scale up to one per Kafka partition. Hot ads are salted, so no task gets a much larger share.
+  - **Small files:** at today's rate a 5-min file is only ~3.5 MB compressed, so the hourly compaction keeps reconciliation scanning ~5 files per hour instead of ~770.
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available:** multi-AZ, 3 replicas per message, and a write must reach 2 of them (`min.insync.replicas=2`). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and the producer retries each click for up to 5 min. Its 32 MB buffer (`buffer.memory`) would hold ~9 min at ~200 clicks/s per host across ~50 hosts, so the retry budget runs out first. Clicks still unsent after 5 min are dropped and go unbilled (see the fault tolerance table). Undercounting favors advertisers, so this is accepted for a rare event.
@@ -130,6 +143,8 @@ flowchart LR
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
 
 ### Fault tolerance (exactly-once counting)
+- **Why dedup in Flink, not ClickHouse:** ClickHouse's ReplacingMergeTree drops duplicate rows only during background merges, while materialized views aggregate rows as soon as they're inserted, so a duplicate click would already be counted. Exact counts would then need `FINAL` or `uniqExact` over raw clicks at query time, which is slow at billions of rows. Flink drops duplicates before counting, so ClickHouse only stores totals.
+
 | Failure | Effect without handling | Handling |
 |---|---|---|
 | Producer retry after a lost ack | Duplicate event | Idempotent producer, plus Flink dedup by impression_id |
@@ -139,8 +154,9 @@ flowchart LR
 | Produce still failing after the 5-min retry budget (Kafka unreachable) | Click dropped, unbilled | The send callback logs the event with its impression_id (so it can be backfilled by hand) and increments `click_events_dropped_total`. Page on-call when that metric is above 0 for 1 min, and alert separately when the producer's error rate rises, before the budget runs out. |
 | Flink crash | Replays events since the last checkpoint | Kafka offsets, dedup state and window state restore together. Re-emitted windows overwrite the same (ad_id, minute) row; totals are never added twice. |
 | ClickHouse write fails | Window result missing | Retry with backoff and jitter. After 5 failures the job restarts from its checkpoint (nothing lost; Kafka keeps the data). Alert when lag > 5 min. |
+| S3 sink task crash | Buffered clicks not yet in S3 | Offsets weren't committed, so it re-reads from Kafka and rewrites the same file names: no loss, no duplicates. Alert when the sink's consumer lag exceeds 15 min, because reconciliation waits for it. |
 | Malformed event | Job crash loop | Send it to a DLQ (dead-letter queue) topic and alert. |
-| Event later than the 5 min allowed lateness | Missing from provisional counts | Goes to S3; counted by reconciliation. |
+| Event later than the 5 min allowed lateness | Missing from provisional counts | Already in S3 through the sink; counted by reconciliation. |
 
 The final backstop for every row in this table is the hourly and nightly recount from S3. If the stream has any bug, the counts still converge to the raw log.
 
