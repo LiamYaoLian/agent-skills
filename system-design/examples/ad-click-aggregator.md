@@ -26,7 +26,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 **Not prioritized:**
 - **Durability:** covered under fault tolerance. Kafka uses RF=3 (each message stored on 3 brokers), and the raw log in S3 is the source of truth.
 - **Audit:** the raw clicks retained in S3 settle billing disputes. No separate audit trail.
-- **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed (a keyed hash, so they can't be forged). Fraud ML is out of scope.
+- **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed (a keyed hash, so they can't be forged), which also stops the redirect from being pointed at another site. Fraud ML is out of scope.
 - **Fairness:** per-advertiser rate limits on queries.
 - **Low cost:** aggregates are small, and the raw log is 200M × 300 B ≈ 60 GB/day, ~15 GB/day compressed in S3.
 
@@ -41,11 +41,11 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 ## 4. API
 | Endpoint | FR | Notes |
 |---|---|---|
-| `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An invalid or expired token is still redirected but not counted. |
+| `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, target_url, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An expired token is still redirected but not counted; a token with a bad signature gets 400, because its URL can't be trusted. |
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | `tz`: IANA timezone (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{bucket_start, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
-- **Postgres** holds ad metadata. It is small and relational, and the Click Service caches it.
+- **Postgres** holds ad metadata. It is small and relational. The Query Service reads it to check ad ownership, and ad serving reads `target_url` from it when signing click tokens.
 - **Kafka** is the durable click buffer, retained 7 days so data can be replayed.
 - **S3 (Parquet, a columnar file format)** holds the raw click log, the source of truth for reconciliation.
 - **ClickHouse** holds the aggregates. Time-range scans and rollups (pre-summed hourly and daily totals) are fast, and upserts are idempotent (ReplacingMergeTree: a later row with the same key replaces the earlier one).
@@ -72,9 +72,9 @@ flowchart LR
   A[Advertiser] --> QS[Query Service]
   QS --> RC[(Redis cache)]
   QS --> CH
-  CS --> PG[(Postgres ads<br/>cached locally)]
+  QS --> PG[(Postgres ads)]
 ```
-- **Click Service:** stateless. Verifies the token, logs the click, and redirects.
+- **Click Service:** stateless, with no database. Verifies the token, logs the click, and redirects to the URL inside the token.
 - **Flink:** dedups by impression_id, then counts clicks in 1-minute event-time windows (bucketed by when the click happened, not when it was processed).
 - **Spark:** recomputes counts from S3 and corrects ClickHouse, which turns provisional counts final.
 - **Query Service:** checks authorization, picks the rollup table, and caches recent results for 30 s.
@@ -82,7 +82,7 @@ flowchart LR
 ## 7. How Each Functional Requirement Works
 **FR1 Click and redirect** (`GET /c?t=…`)
 1. The Click Service verifies the HMAC and expiry (24 h).
-2. It looks up `target_url` from its local cache, falling back to Postgres.
+2. It takes `target_url` from the token, so the redirect needs no lookup and has no cache to miss.
 3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out, it redirects anyway and the producer keeps retrying in the background.
 4. It returns `302` to `target_url`, whether or not the click was counted.
 
@@ -101,7 +101,7 @@ flowchart LR
 ## 8. Deep Dive
 
 ### Consistency vs. availability
-- **Redirect:** depends only on the token and the local ad cache. Flink and ClickHouse can be down and redirects still work.
+- **Redirect:** depends only on the token. Postgres, Flink and ClickHouse can be down and redirects still work.
 - **Two levels of consistency for counts:**
   - **Provisional** counts come from the stream within 2 minutes.
   - **Final** counts come from the batch recount of the raw log.
@@ -109,7 +109,7 @@ flowchart LR
 - **Billing reads only final buckets.**
 
 ### Performance
-- **Redirect budget:** HMAC check in µs, local cache in µs, Kafka ack p99 ~5 ms, capped at Kafka's p99.9 (~20 ms). Even at the cap that is well under 50 ms.
+- **Redirect budget:** HMAC check in µs, no lookup, Kafka ack p99 ~5 ms, capped at Kafka's p99.9 (~20 ms). Even at the cap that is well under 50 ms.
 - **Freshness budget:** 60 s window + 30 s watermark + ~10 s flush and insert ≈ 100 s, under the 2-minute target. Windows are written as idempotent upserts as they close, rather than waiting for Flink's exactly-once checkpoint commit, which would add a checkpoint interval.
 - **Query:** reads are pre-aggregated, so 30 days at 1-minute granularity is at most 43k rows from one sort-key range. Longer ranges read rollups. Dashboard refreshes hit the Redis cache (30 s).
 
@@ -125,7 +125,7 @@ flowchart LR
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and each producer's in-memory buffer (`buffer.memory`, 32 MB by default) holds ~9 minutes of clicks (at ~200 clicks/s per host across ~50 hosts). Clicks after that are lost and go unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
-- **Postgres down:** the local cache keeps serving, since target URLs rarely change. A cache miss while Postgres is down returns 503. This is rare, because hot ads are always cached.
+- **Postgres down:** redirects are unaffected, since the target URL is in the token. Only the Query Service's ownership check fails, so metrics queries return 503.
 - **Click Service:** stateless, multi-AZ behind the load balancer.
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
 
@@ -147,4 +147,5 @@ The final backstop for every row in this table is the hourly and nightly recount
 - **One click per impression:** the impression_id comes from a signed token, so a client can't invent new impressions. The 24 h dedup window matches the token's lifetime.
 - **Event time comes from the server:** `ts` is when the Click Service received the click, not the client's clock, so client clock skew or tampering can't move a click into another bucket. Click Service clocks are NTP-synced, and millisecond skew doesn't matter at 1-minute granularity.
 - **Buckets are stored in UTC:** timezones are applied at query time. Day buckets for non-UTC timezones are built from hourly (or minute) rows, never from UTC days.
-- **Invalid or expired tokens:** the user is still redirected, but the click isn't counted. These events go to a separate topic so fraud analysis can use them later.
+- **Expired or badly signed tokens:** expired ones are still redirected but not counted; badly signed ones get 400. Both go to a separate topic so fraud analysis can use them later.
+- **URL changes:** a new target URL applies to impressions served after the change. Older tokens (up to 24 h) still go to the URL the user was shown.
