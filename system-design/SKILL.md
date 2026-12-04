@@ -39,7 +39,7 @@ No derived math here: do estimates (storage, bandwidth, memory, shard counts) in
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
 
 ## 5. Database Schema
-Choice of store(s) and why, in one line each. Then one table per entity: fields, types, primary key, indexes, partition/shard key.
+One short line per store: what it holds and why, in a few words (e.g. "Postgres holds ad metadata: small and relational"). Who reads it, settings and engine internals go where they matter (sections 7–8). Then one table per entity: fields, types, primary key, indexes, partition/shard key.
 
 ## 6. High-Level Architecture
 A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does. For batch compute choices (e.g. ClickHouse reading S3 vs Spark), use [references/tech-choices.md](references/tech-choices.md).
