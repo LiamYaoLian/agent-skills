@@ -13,7 +13,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when Flink or ClickHouse is down, then counted later. **Metrics: eventually consistent.** Recent minutes are *provisional*; counts become *final* after reconciliation. |
+| **Consistency vs. availability** | **Redirect: AP.** It depends only on the token, so it works with Postgres, Flink and ClickHouse down. **Ingestion: AP.** Clicks are accepted even when Flink or ClickHouse is down, then counted later. **Metrics: eventually consistent.** Recent minutes are *provisional*; counts become *final* after reconciliation. The API's `final` flag says which, and billing reads only final buckets. |
 | **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. |
 
 **Picked**
@@ -112,10 +112,6 @@ flowchart LR
 4. An hourly job compacts each hour folder into ~128 MB files.
 
 ## 8. Deep Dive
-
-### Consistency vs. availability
-- **Redirect** depends only on the token, so it works with Postgres, Flink and ClickHouse down.
-- **Counts** are provisional from the stream within 2 min and final after the recount. The `final` flag says which, and billing reads only final buckets.
 
 ### Performance
 - **Redirect:** HMAC check in µs, no lookup, Kafka ack p99 ~5 ms, capped at ~20 ms: well under 50 ms.
