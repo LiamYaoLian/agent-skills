@@ -31,12 +31,14 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **Low cost:** aggregates are small, and the raw log is ~15 GB/day compressed in S3.
 
 ## 3. Constraints
-- **Ads:** 10M active ads.
-- **Clicks:** 10k/s peak, ~2k/s average (~200M/day).
-- **Raw click event:** ~300 B (IDs, timestamp, IP, user agent).
-- **Queries:** ~1k QPS from advertiser dashboards.
-- **Retention:** minute-level metrics for 90 days; hourly and daily for years.
-- **Growth:** design for 10× peak (100k clicks/s) without a redesign.
+- **Traffic:**
+  - Clicks (writes): 10k/s peak, ~2k/s average (~200M/day).
+  - Queries (reads): ~1k QPS from advertiser dashboards.
+- **Data:**
+  - 10M active ads.
+  - Raw click event: ~300 B (IDs, timestamp, IP, user agent).
+  - Retention: minute-level metrics for 90 days; hourly and daily metrics and raw clicks for years.
+- **Growth:** 10× peak traffic (100k clicks/s), and years of raw clicks and rollups, without a redesign.
 
 ## 4. API
 | Endpoint | FR | Notes |
