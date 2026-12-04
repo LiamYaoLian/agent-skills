@@ -42,7 +42,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Endpoint | FR | Notes |
 |---|---|---|
 | `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An invalid or expired token is still redirected but not counted. |
-| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | `tz`: IANA timezone (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
+| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | `tz`: IANA timezone (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{bucket_start, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
 - **Postgres** holds ad metadata. It is small and relational, and the Click Service caches it.
@@ -55,8 +55,8 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
 | Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id (ad_id plus a small suffix, to spread one ad over several partitions) for hot ads |
 | S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour (one folder per date and hour, e.g. `dt=2026-12-04/hour=13`) |
-| ClickHouse `ad_clicks_1m` | ad_id, minute_ts, clicks, version | ORDER BY (ad_id, minute_ts) (the sort key); partitioned by day; TTL 90 days |
-| ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, ts, clicks | rollups built from `_1m`; kept for years |
+| ClickHouse `ad_clicks_1m` | ad_id, minute_ts (start of the UTC minute), clicks, version (the newest row wins on replace) | ORDER BY (ad_id, minute_ts) (the sort key); partitioned by day; TTL 90 days |
+| ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, hour_ts / day_ts, clicks | rollups built from `_1m`; kept for years |
 
 ## 6. High-Level Architecture
 ```mermaid
@@ -90,7 +90,7 @@ flowchart LR
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
 1. The Query Service checks that the ad belongs to the caller.
 2. It picks the table: `1m` for ranges up to 90 days, otherwise `1h` or `1d`. For a timezone offset that isn't a whole hour, day buckets are built from `1h` (or from `1m` for 30/45-minute offsets).
-3. It runs `SELECT ts, clicks … WHERE ad_id = ? AND ts BETWEEN …`, a single range scan on the sort key.
+3. It runs `SELECT minute_ts, clicks … WHERE ad_id = ? AND minute_ts BETWEEN …` (or `hour_ts` / `day_ts`), a single range scan on the sort key.
 4. It returns the buckets, with `final=false` for minutes not yet reconciled.
 
 **Aggregation pipeline** (keeps FR2 fresh)
