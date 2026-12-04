@@ -14,7 +14,8 @@ Numbered list (FR1, FR2, …) of what users can do. Core features only; put anyt
 Always required (never "not prioritized"):
 - **Consistency vs. availability**: for each FR or kind of data, which wins during a network partition and why, and the consistency level (strong, read-your-writes, eventual). It often differs per operation, e.g. reads AP, unique-ID creation CP.
 - **Performance**: latency for online paths (e.g. p99 < 200 ms); throughput, freshness or completion time for batch/async paths (e.g. nightly job done in 2 h).
-- **Scalability**: the growth to handle (e.g. 10× peak QPS, 5 years of data) without a redesign.
+
+Scalability is always covered too, but its growth target goes in section 3 and its analysis in the deep dive.
 
 Then pick only the 1–3 others that matter most for this system. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
 Candidates: availability, correctness, fault tolerance, durability, audit, security, fairness, low cost. The ones that overlap:
@@ -26,7 +27,7 @@ Candidates: availability, correctness, fault tolerance, durability, audit, secur
 End with: **Not prioritized:** every candidate you didn't pick, each with a few words on why ("covered under X" is fine). Each candidate appears exactly once, chosen or not.
 
 ## 3. Constraints
-Only the starting numbers the design builds on, stated as assumptions: users or DAU, read and write QPS (average and peak), typical object size, retention, and fixed limits (budget, existing tech, regulations, third-party SLAs). No derived math here: do estimates (storage, bandwidth, memory, shard counts) in the deep dive, where they justify a decision. For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
+Only the starting numbers the design builds on, stated as assumptions: users or DAU, read and write QPS (average and peak), typical object size, retention, the growth to design for without a redesign (e.g. 10× peak, 5 years of data), and fixed limits (budget, existing tech, regulations, third-party SLAs). No derived math here: do estimates (storage, bandwidth, memory, shard counts) in the deep dive, where they justify a decision. For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
 
 ## 4. API
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
@@ -41,6 +42,6 @@ A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and s
 For each FR: the API call that starts it, then the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
 
 ## 8. Deep Dive
-One subsection per always-required item (for consistency vs. availability: how each operation gets its consistency level), then one per requirement picked in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
+One subsection per always-required item (for consistency vs. availability: how each operation gets its consistency level), one for scalability (using the section 3 numbers), then one per requirement picked in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
 - **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
 - **Scaling bottlenecks** (only under scalability; performance covers just the latency budget of a single request): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas). Follow a hot key through every tier it can reach (CDN, local cache, shared cache, DB partition) and check each one holds when the tier above it fails or goes cold (outage, mass expiry, restart); a single DB key can't be split, so bound its read load with the tiers above and spread hot writes yourself (sharded counters, async aggregation).
