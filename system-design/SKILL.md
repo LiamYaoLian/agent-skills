@@ -12,8 +12,13 @@ Numbered list (FR1, FR2, …) of what users can do. Core features only; put anyt
 
 ## 2. Non-Functional Requirements
 Pick only the 3–5 that matter most for this system, each with a target number where possible (e.g. p99 < 200 ms, 99.99% available).
-Candidates: consistency vs. availability tradeoff, correctness, fault tolerance, durability, latency, scalability, audit, security, fairness, low cost.
-End with: **Not prioritized:** the candidates you didn't pick, each with a few words on why.
+Candidates: consistency vs. availability tradeoff, correctness, fault tolerance, durability, latency, scalability, audit, security, fairness, low cost. The ones that overlap:
+- **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
+- **Fault tolerance**: results stay right when components fail (partial failures, no double-apply, no lost work). Pick it over availability when a wrong result is worse than downtime.
+- **Correctness**: results are right even with no failures (concurrency, business rules).
+- **Durability**: acknowledged data is never lost.
+
+End with: **Not prioritized:** every candidate you didn't pick, each with a few words on why ("covered under X" is fine). Each candidate appears exactly once, chosen or not.
 
 ## 3. Constraints
 Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, and fixed limits (budget, existing tech, regulations, third-party SLAs).
