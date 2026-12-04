@@ -123,17 +123,17 @@ flowchart LR
 - **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Fault tolerance (exactly-once counting)
-| Failure | Effect | Handling |
+| Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| Duplicate click (producer retry, double click, user retry after a crash) | Counted twice | Idempotent producer, plus Flink dedup by impression_id |
-| Click Service crashes while a slow produce is still retrying | A few clicks lost | Accepted: needs a crash inside a rare sub-second window |
-| Kafka unreachable past the 5-min retry | Click dropped, unbilled | Log it with its impression_id for manual backfill. Page when `click_events_dropped_total` > 0 for 1 min; warn earlier on producer errors. |
-| Flink crash | Replays since the last checkpoint | Offsets and state restore together; re-emitted windows overwrite the same row |
-| ClickHouse write fails | Window result missing | Retry with backoff and jitter; after 5 failures, restart from the checkpoint. Warn when Flink lag > 2 min for 5 min; page when > 10 min. |
-| Kafka replay after buckets are final | Stream rows overwrite final counts | Reconciled versions always win (see version) |
-| S3 sink crash | Buffered clicks not in S3 | Re-reads from uncommitted offsets and rewrites the same files. Alert when sink lag > 15 min, since reconciliation waits on it. |
-| Malformed event | Job crash loop | DLQ (dead-letter queue) topic and alert |
-| Event over 5 min late | Missing from provisional counts | Counted by reconciliation |
+| **Duplicate click** (producer retry, double click, user retry after a crash): counted twice. | Idempotent producer, plus Flink dedup by impression_id. | Kafka transactions alone: they stop producer duplicates but not a user's double click. |
+| **Click Service crashes while a slow produce is still retrying:** a few clicks lost. | Accepted: it needs a crash inside a rare sub-second window. | Spool each click to local disk first: an fsync on every redirect for a loss this rare. |
+| **Kafka unreachable past the 5-min retry:** click dropped, unbilled. | Log it with its impression_id for manual backfill. Page when `click_events_dropped_total` > 0 for 1 min; warn earlier on producer errors. | Retry forever: unbounded memory on every Click Service host during an outage. |
+| **Flink crash:** events since the last checkpoint replay. | Offsets and state restore together; re-emitted windows overwrite the same row. | A two-phase-commit sink to ClickHouse: it would hold results until each checkpoint (see Performance), and idempotent upserts already make replays safe. |
+| **ClickHouse write fails:** window result missing. | Retry with backoff and jitter; after 5 failures, restart from the checkpoint. Warn when Flink lag > 2 min for 5 min; page when > 10 min. | Skip the window and let reconciliation fix it: provisional counts would be wrong for over an hour. |
+| **Kafka replay after buckets are final:** stream rows overwrite final counts. | Reconciled versions always win (see version). | Block replays of reconciled hours: replays are how stream bugs get fixed, so they must be safe, not blocked. |
+| **S3 sink crash:** buffered clicks not in S3. | Re-reads from uncommitted offsets and rewrites the same files. Alert when sink lag > 15 min, since reconciliation waits on it. | Cut files by wall-clock time: a replay would cut at different offsets and leave duplicate records. |
+| **Malformed event:** job crash loop. | DLQ (dead-letter queue) topic and alert. | Drop it silently: hides producer bugs and loses the evidence. |
+| **Event over 5 min late:** missing from provisional counts. | Counted by reconciliation. | Allow more lateness: more window state held open for very few events. |
 
 The backstop for every row is the recount from S3: if the stream has any bug, counts still converge to the raw log.
 
@@ -152,11 +152,11 @@ The backstop for every row is the recount from S3: if the stream has any bug, co
 ### Scalability (to 100k clicks/s)
 The Click and Query Services are stateless and scale out, Kafka takes only 30 MB/s at 10×, and minute rows (~2.5 GB/day) expire after 90 days. What needs work:
 
-| Issue | Resolution | Tradeoff / why |
+| Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, so its clicks spread over all partitions. Flink counts in two stages: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. | One extra Flink stage. Keying by ad_id and salting hot ads would need a hot-ads list, and nothing needs per-ad order, since windows use event time. |
-| **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Idle capacity most of the time, which is cheaper than missing freshness for hours after every restart. |
-| **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Slower state access than in memory, but it fits and checkpoints incrementally. |
-| **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | Adds up to 5 s to freshness. Batching in Flink, not ClickHouse's `async_insert`, keeps flush timing under the job's control. |
-| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run (why Kafka Connect: tech choices). |
-| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. |
+| **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, so its clicks spread over all partitions. Flink counts in two stages: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. | Key by ad_id and salt only hot ads: it needs a hot-ads list kept current, and nothing needs per-ad order, since windows use event time. |
+| **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Autoscale Flink on lag: rescaling restarts the job from a checkpoint and takes minutes, so it adds delay just when the backlog builds. |
+| **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Keep state on the JVM heap: ~80 GB of heap means long GC pauses and full, slow checkpoints. |
+| **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would batch instead, taking flush timing, and so freshness, out of the job's control. |
+| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | The Click Service writing to S3 directly: S3 latency and errors would land on the redirect path. |
+| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | A separate ClickHouse cluster for batch: full isolation, but a second cluster to run for ~150 GB a night. |
