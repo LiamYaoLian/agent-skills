@@ -16,7 +16,7 @@ Always required (never "not prioritized"):
 - **Performance**: latency for online paths (e.g. p99 < 200 ms); throughput, freshness or completion time for batch/async paths (e.g. nightly job done in 2 h).
 - **Scalability**: the growth to handle (e.g. 10× peak QPS, 5 years of data) without a redesign.
 
-Then pick only the 1–3 others that matter most for this system. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). For each target, say why this level and what one level stricter would cost (e.g. 99.9% → 99.99% means ~43 → ~4 min downtime/month, which needs automated failover and often multi-region). For an absolute target with no stricter level (e.g. zero duplicate IDs), just say it is absolute. Set targets on the component that must meet them: a dependency that fails open can have a looser one.
+Then pick only the 1–3 others that matter most for this system. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
 Candidates: availability, correctness, fault tolerance, durability, audit, security, fairness, low cost. The ones that overlap:
 - **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
 - **Fault tolerance**: results stay right when components fail (partial failures, no double-apply, no lost work). Pick it over availability when a wrong result is worse than downtime.
