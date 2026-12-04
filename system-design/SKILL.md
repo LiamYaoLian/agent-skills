@@ -1,0 +1,34 @@
+---
+name: system-design
+description: Write a concise system design doc (requirements, constraints, schema, architecture diagram, request flows, deep dive on failure modes and scaling). Use when the user asks to design a system, write a design doc, or prepare a system design interview answer.
+---
+
+# System Design Doc
+
+Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on.
+
+## 1. Functional Requirements
+Numbered list (FR1, FR2, …) of what users can do. Core features only; put anything else under "Out of scope".
+
+## 2. Non-Functional Requirements
+Pick only the 3–5 that matter most for this system, each with a target number where possible (e.g. p99 < 200 ms, 99.99% available).
+Candidates: consistency vs. availability tradeoff, correctness, fault tolerance, durability, latency, scalability, audit, security, fairness, low cost.
+End with: **Not prioritized:** the candidates you didn't pick, each with a few words on why.
+
+## 3. Constraints
+Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, and fixed limits (budget, existing tech, regulations, third-party SLAs).
+
+## 4. Database Schema
+Choice of store(s) and why, in one line each. Then one table per entity: fields, types, primary key, indexes, partition/shard key.
+
+## 5. High-Level Architecture
+A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does.
+
+## 6. How Each Functional Requirement Works
+For each FR: the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
+
+## 7. Deep Dive
+For each chosen non-functional requirement, explain how the design meets it. Cover:
+- **Failure modes**: race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
+- **Scaling bottlenecks**: the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
+- Tradeoffs you made and what you gave up.
