@@ -24,7 +24,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
 
 **Not prioritized:**
-- **Durability:** covered under fault tolerance. Kafka uses RF=3 (each message stored on 3 brokers), and the raw log in S3 is the source of truth.
+- **Durability:** covered under fault tolerance. Kafka keeps 3 replicas of every message, and the raw log in S3 is the source of truth.
 - **Audit:** the raw clicks retained in S3 settle billing disputes. No separate audit trail.
 - **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed (a keyed hash, so they can't be forged), which also stops the redirect from being pointed at another site. Fraud ML is out of scope.
 - **Fairness:** per-advertiser rate limits on queries.
@@ -54,7 +54,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 |---|---|---|
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
 | Kafka `clicks` | impression_id, ad_id, received_at (server time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id (ad_id plus a small suffix, to spread one ad over several partitions) for hot ads |
-| S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour (one folder per date and hour, e.g. `dt=2026-12-04/hour=13`) |
+| S3 `raw_clicks` | same fields as Kafka | one folder per date and hour (`date=2026-12-04/hour=13/`) |
 | ClickHouse `ad_clicks_1m` | ad_id, minute_ts (start of the UTC minute), clicks, version (the newest row wins on replace) | ORDER BY (ad_id, minute_ts) (the sort key); partitioned by day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, hour_ts / day_ts, clicks | rollups built from `_1m`; kept for years |
 
@@ -124,7 +124,7 @@ flowchart LR
 - **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
-- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and the producer retries each click for up to 5 min. Its 32 MB buffer (`buffer.memory`) would hold ~9 min at ~200 clicks/s per host across ~50 hosts, so the retry budget runs out first. Clicks still unsent after 5 min are dropped and go unbilled (see the fault tolerance table). Undercounting favors advertisers, so this is accepted for a rare event.
+- **Kafka is assumed highly available:** multi-AZ, 3 replicas per message, and a write must reach 2 of them (`min.insync.replicas=2`). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and the producer retries each click for up to 5 min. Its 32 MB buffer (`buffer.memory`) would hold ~9 min at ~200 clicks/s per host across ~50 hosts, so the retry budget runs out first. Clicks still unsent after 5 min are dropped and go unbilled (see the fault tolerance table). Undercounting favors advertisers, so this is accepted for a rare event.
 - **Postgres down:** redirects are unaffected, since the target URL is in the token. Only the Query Service's ownership check fails, so metrics queries return 503.
 - **Click Service:** stateless, multi-AZ behind the load balancer.
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
