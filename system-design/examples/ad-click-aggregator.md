@@ -109,10 +109,9 @@ flowchart LR
 ## 8. Deep Dive
 
 ### Performance
-- **Redirect:** HMAC check in µs, no lookup, Kafka ack p99 ~5 ms, capped at ~20 ms: well under 50 ms.
-- **Freshness:** 60 s window + 30 s watermark + ≤ 5 s batch + insert ≈ 100 s, under 2 min. Windows are upserted as they close, not at Flink's checkpoint commit, which would add a checkpoint interval.
-- **Query:** at most 43k rows (30 days of minutes) from one sort-key range; longer ranges read rollups; repeats hit Redis.
-- **Why Redis, not ClickHouse's query cache:** that cache is per server, a hit still takes a ClickHouse query slot, and it is gone when ClickHouse is down, which is when the stale fallback needs it.
+- **Redirect (p99 < 50 ms):** the target URL is in the token, so the redirect needs no lookup, and the wait for Kafka's ack is capped at its p99.9 (~20 ms), so a slow broker can't stall users.
+- **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
+- **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes; Redis rather than ClickHouse's per-server query cache, because it is shared and still answers when ClickHouse is down (the stale fallback).
 
 ### Scalability (to 100k clicks/s)
 - **Services and Kafka:** both services are stateless and scale out. Kafka at 10× takes 30 MB/s, so its 64+ partitions are sized for Flink parallelism, not bandwidth.
