@@ -27,7 +27,13 @@ Candidates: availability, correctness, fault tolerance, durability, audit, secur
 End with: **Not prioritized:** every candidate you didn't pick, each with a few words on why ("covered under X" is fine). Each candidate appears exactly once, chosen or not.
 
 ## 3. Constraints
-Only the starting numbers the design builds on, stated as assumptions: users or DAU, read and write QPS (average and peak), typical object size, retention, the growth to design for without a redesign (e.g. 10× peak, 5 years of data), and fixed limits (budget, existing tech, regulations, third-party SLAs). No derived math here: do estimates (storage, bandwidth, memory, shard counts) in the deep dive, where they justify a decision. For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
+Only the starting numbers the design builds on, stated as assumptions, in these groups:
+- **Traffic:** users or DAU, read and write QPS (average and peak).
+- **Data:** number of entities, typical object size, retention.
+- **Growth:** what to handle without a redesign, for traffic and for data (e.g. 10× peak, 5 years of data).
+- **Fixed limits:** budget, existing tech, regulations, third-party SLAs; leave the group out if there are none.
+
+No derived math here: do estimates (storage, bandwidth, memory, shard counts) in the deep dive, where they justify a decision. For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
 
 ## 4. API
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
