@@ -101,7 +101,7 @@ flowchart LR
 4. Spark recomputes from S3 hourly for recent data and nightly for the full previous day. Hour H is recomputed at about H+1:15, once the sink's committed offsets show every click up to H+1:05 (5 min lateness plus 5 min file rotation) is in S3. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
 
 **Raw-log pipeline** (feeds reconciliation)
-1. Kafka Connect S3 sink tasks (at most one per Kafka partition) buffer clicks per partition and per hour folder. The folder comes from `received_at`, so a late click lands in its own hour.
+1. Kafka Connect runs up to 64 sink tasks, one per Kafka partition at most (each partition is read by a single task, so extra tasks would sit idle). Each task buffers clicks per partition and per hour folder. The folder comes from `received_at`, so a late click lands in its own hour.
 2. A file closes after 5 min of record time (`rotate.interval.ms`) or 400k records (~120 MB raw, `flush.size`), whichever comes first, and is uploaded as Parquet.
 3. Kafka offsets are committed only after the upload. File names are `clicks+<partition>+<start offset>.parquet`, so a replay after a crash rewrites the same files: no loss and no duplicates. Wall-clock rotation (`rotate.schedule.interval.ms`) is not used, because it would make the files differ on replay.
 4. An hourly Spark job compacts each hour folder into ~128 MB files.
@@ -133,7 +133,7 @@ flowchart LR
 - **Bottleneck 4: writing the raw log to S3.** Batching removes the per-click cost: one PUT per click would be 200M PUTs/day (~$1,000/day) and over S3's ~3,500 PUT/s per prefix at peak. With batching:
   - **Request rate:** time rotation gives ~64 × 12 ≈ 770 files/hour, far under S3's limits, and stays the same at 10× because files just get bigger.
   - **Sink memory:** an open file buffers up to 5 min or 400k records. At 10× that is ~120 MB raw per open file, and near an hour boundary a partition has two open (current and previous hour), so ≤ ~15 GB across the Connect cluster. `flush.size` is what caps it.
-  - **Throughput:** 10× is 30 MB/s raw, mostly Parquet-encoding CPU; tasks scale up to one per Kafka partition. Hot ads are salted, so no task gets a much larger share.
+  - **Throughput:** 10× is 30 MB/s raw, mostly Parquet-encoding CPU; the sink scales out to 64 tasks, one per Kafka partition. Hot ads are salted, so no task gets a much larger share.
   - **Small files:** at today's rate a 5-min file is only ~3.5 MB compressed, so the hourly compaction keeps reconciliation scanning ~5 files per hour instead of ~770.
 
 ### Availability (redirect 99.99%, query 99.9%)
