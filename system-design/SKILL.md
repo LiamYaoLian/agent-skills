@@ -36,7 +36,7 @@ One line per endpoint, mapped to its FR: method and path (or RPC name), key requ
 Choice of store(s) and why, in one line each. Then one table per entity: fields, types, primary key, indexes, partition/shard key.
 
 ## 6. High-Level Architecture
-A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does.
+A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and stores. One line per component on what it does. For batch compute choices (e.g. ClickHouse reading S3 vs Spark), use [references/tech-choices.md](references/tech-choices.md).
 
 ## 7. How Each Functional Requirement Works
 For each FR: the API call that starts it, then the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
