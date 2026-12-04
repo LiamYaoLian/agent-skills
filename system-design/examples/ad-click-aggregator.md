@@ -41,8 +41,8 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 ## 4. API
 | Endpoint | FR | Notes |
 |---|---|---|
-| `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, target_url, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An expired token is still redirected but not counted; a token with a bad signature gets 400, because its URL can't be trusted. |
-| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | `tz`: IANA timezone (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{bucket_start, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
+| `GET /click-redirect?token=<click_token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, target_url, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An expired token is still redirected but not counted; a token with a bad signature gets 400, because its URL can't be trusted. |
+| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&timezone` | FR2 | `timezone` is an IANA name (e.g. `America/New_York`) and sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{bucket_start, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
 - **Postgres** holds ad metadata. It is small and relational. The Query Service reads it to check ad ownership, and ad serving reads `target_url` from it when signing click tokens.
@@ -53,7 +53,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Store / table | Fields | Key |
 |---|---|---|
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
-| Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id (ad_id plus a small suffix, to spread one ad over several partitions) for hot ads |
+| Kafka `clicks` | impression_id, ad_id, received_at (server time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id (ad_id plus a small suffix, to spread one ad over several partitions) for hot ads |
 | S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour (one folder per date and hour, e.g. `dt=2026-12-04/hour=13`) |
 | ClickHouse `ad_clicks_1m` | ad_id, minute_ts (start of the UTC minute), clicks, version (the newest row wins on replace) | ORDER BY (ad_id, minute_ts) (the sort key); partitioned by day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, hour_ts / day_ts, clicks | rollups built from `_1m`; kept for years |
@@ -80,10 +80,10 @@ flowchart LR
 - **Query Service:** checks authorization, picks the rollup table, and caches recent results for 30 s.
 
 ## 7. How Each Functional Requirement Works
-**FR1 Click and redirect** (`GET /c?t=…`)
+**FR1 Click and redirect** (`GET /click-redirect?token=…`)
 1. The Click Service verifies the HMAC and expiry (24 h).
 2. It takes `target_url` from the token, so the redirect needs no lookup and has no cache to miss.
-3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out, it redirects anyway and the producer keeps retrying in the background.
+3. It produces `{impression_id, ad_id, received_at}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out, it redirects anyway and the producer keeps retrying in the background for up to 5 min (`delivery.timeout.ms`, the producer's total retry budget per event).
 4. It returns `302` to `target_url`, whether or not the click was counted.
 
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
@@ -124,7 +124,7 @@ flowchart LR
 - **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
-- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and each producer's in-memory buffer (`buffer.memory`, 32 MB by default) holds ~9 minutes of clicks (at ~200 clicks/s per host across ~50 hosts). Clicks after that are lost and go unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
+- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and the producer retries each click for up to 5 min. Its 32 MB buffer (`buffer.memory`) would hold ~9 min at ~200 clicks/s per host across ~50 hosts, so the retry budget runs out first. Clicks still unsent after 5 min are dropped and go unbilled (see the fault tolerance table). Undercounting favors advertisers, so this is accepted for a rare event.
 - **Postgres down:** redirects are unaffected, since the target URL is in the token. Only the Query Service's ownership check fails, so metrics queries return 503.
 - **Click Service:** stateless, multi-AZ behind the load balancer.
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
@@ -136,6 +136,7 @@ flowchart LR
 | User clicks twice, or retries after a slow redirect | Duplicate event | Same impression_id, deduped |
 | Click Service crash after the Kafka ack, before the 302 | User retries | The retry is deduped |
 | Click Service crash while a produce is still being retried (ack slower than Kafka's p99.9) | Those few clicks lost | Accepted: it needs a host crash inside a window of well under a second, on the rare slow ack. |
+| Produce still failing after the 5-min retry budget (Kafka unreachable) | Click dropped, unbilled | The send callback logs the event with its impression_id (so it can be backfilled by hand) and increments `click_events_dropped_total`. Page on-call when that metric is above 0 for 1 min, and alert separately when the producer's error rate rises, before the budget runs out. |
 | Flink crash | Replays events since the last checkpoint | Kafka offsets, dedup state and window state restore together. Re-emitted windows overwrite the same (ad_id, minute) row; totals are never added twice. |
 | ClickHouse write fails | Window result missing | Retry with backoff and jitter. After 5 failures the job restarts from its checkpoint (nothing lost; Kafka keeps the data). Alert when lag > 5 min. |
 | Malformed event | Job crash loop | Send it to a DLQ (dead-letter queue) topic and alert. |
@@ -145,7 +146,7 @@ The final backstop for every row in this table is the hourly and nightly recount
 
 ### Correctness (counting rules with no failures)
 - **One click per impression:** the impression_id comes from a signed token, so a client can't invent new impressions. The 24 h dedup window matches the token's lifetime.
-- **Event time comes from the server:** `ts` is when the Click Service received the click, not the client's clock, so client clock skew or tampering can't move a click into another bucket. Click Service clocks are NTP-synced, and millisecond skew doesn't matter at 1-minute granularity.
+- **Event time comes from the server:** `received_at` is when the Click Service received the click, not the client's clock, so client clock skew or tampering can't move a click into another bucket. Click Service clocks are NTP-synced, and millisecond skew doesn't matter at 1-minute granularity.
 - **Buckets are stored in UTC:** timezones are applied at query time. Day buckets for non-UTC timezones are built from hourly (or minute) rows, never from UTC days.
 - **Expired or badly signed tokens:** expired ones are still redirected but not counted; badly signed ones get 400. Both go to a separate topic so fraud analysis can use them later.
 - **URL changes:** a new target URL applies to impressions served after the change. Older tokens (up to 24 h) still go to the URL the user was shown.
