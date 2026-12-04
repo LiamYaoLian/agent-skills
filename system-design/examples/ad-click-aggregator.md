@@ -114,21 +114,17 @@ flowchart LR
 - **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes; Redis rather than ClickHouse's per-server query cache, because it is shared and still answers when ClickHouse is down (the stale fallback).
 
 ### Scalability (to 100k clicks/s)
-- **Services and Kafka:** both services are stateless and scale out. Kafka at 10× takes 30 MB/s, so its 64+ partitions are sized for Flink parallelism, not bandwidth.
-- **Hot ad (50k clicks/s):** Kafka spreads it over all partitions and sink tasks; Flink's two-stage count leaves at most 16 rows per ad per minute for the final sum; ClickHouse still gets one row per (ad, minute); Redis absorbs its dashboard traffic.
-- **Flink catch-up:** at 3× peak capacity it clears a 10-min outage's backlog in ~5 min; 7-day Kafka retention means no outage loses data.
-- **Flink state:** dedup state is ~8 GB today, ~80 GB at 10×, in RocksDB on SSD.
-- **ClickHouse inserts:** each INSERT creates a part that must be merged, and ClickHouse wants about one per second. 4 sink subtasks each inserting every 5 s keep it at ~1/s even at 10× (~30k rows/s, ~37k rows per INSERT).
-- **ClickHouse storage:** minute rows are ~2.5 GB/day and expire after 90 days; only rollups grow.
-- **S3 writes:** one PUT per click would cost ~$1,000/day; batching gives ≤ ~900 files/hour at 10×, and compaction turns a peak hour's ~770 small files into ~21. Sink memory peaks at ~15 GB across the cluster at 10×, capped by the 400k-record limit.
-- **Reconciliation:** ~600 MB per hourly run and ~15 GB nightly (~150 GB at 10×), on the serving cluster with capped threads and memory, nightly off-peak.
+The Click and Query Services are stateless and scale out, Kafka takes only 30 MB/s at 10×, and minute rows (~2.5 GB/day) expire after 90 days. What needs work:
 
-Tradeoffs:
-- **Kafka key impression_id, not ad_id:** ad_id would put a hot ad on one partition, and nothing needs per-ad order since windows use event time.
-- **Batching in Flink, not ClickHouse's `async_insert`:** it keeps flush timing, and so freshness, under the job's control.
-- **Raw log in S3, not a ClickHouse table or Cassandra:** the source of truth must not share ClickHouse's failures, and years of raw clicks (~55 TB/year at 10×) cost far less in S3 than on replicated SSDs. Add a short-TTL raw ClickHouse table only if advertisers need ad-hoc slicing by raw fields.
-- **Kafka Connect, not Flink's FileSink:** the raw log must not depend on the job it checks.
-- **ClickHouse reads S3, not Spark:** a run reads well under 1 TB (~150 GB nightly at 10×), so Spark would be one more system for no gain.
+| Issue | Resolution | Tradeoff / why |
+|---|---|---|
+| **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, so its clicks spread over all partitions. Flink counts in two stages: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. | One extra Flink stage. Keying by ad_id and salting hot ads would need a hot-ads list, and nothing needs per-ad order, since windows use event time. |
+| **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Idle capacity most of the time, which is cheaper than missing freshness for hours after every restart. |
+| **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Slower state access than in memory, but it fits and checkpoints incrementally. |
+| **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | Adds up to 5 s to freshness. Batching in Flink, not ClickHouse's `async_insert`, keeps flush timing under the job's control. |
+| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run. Flink's FileSink would avoid it, but the raw log must not depend on the job it checks. |
+| **Raw log size:** ~55 TB/year at 10×, kept for years. | Keep it in S3. | A ClickHouse table or Cassandra would cost far more on replicated SSDs, and the source of truth must not share ClickHouse's failures. A short-TTL raw ClickHouse table is worth adding only for ad-hoc slicing. |
+| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. Spark isn't needed: a run reads well under 1 TB. |
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available** (multi-AZ; a write must reach 2 of 3 replicas), with no fallback. In a full outage redirects still work, and clicks unsent after the 5-min retry are dropped and unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
