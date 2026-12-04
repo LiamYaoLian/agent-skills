@@ -108,10 +108,20 @@ flowchart LR
 
 ## 8. Deep Dive
 
+### Component tech choices
+- **Click buffer: Kafka, not writing straight to ClickHouse.** A durable 7-day log lets Flink, the S3 sink and replays each read every click on their own, and redirects keep working when they are down.
+- **Stream processing: Flink, not dedup in ClickHouse.** ClickHouse removes duplicates only when it merges parts, so exact counts would need `FINAL` or `uniqExact` over raw clicks on every query; Flink drops duplicates before counting.
+- **Aggregates: ClickHouse, not Cassandra or Druid/Pinot.** Cassandra has no group-by, so rollups and timezone sums would move into application code. Druid and Pinot fit the queries too, but ClickHouse can also read S3 and rewrite rows in SQL, so reconciliation needs no other system.
+- **Raw log: S3, not a ClickHouse table or Cassandra.** Years of raw clicks (~55 TB/year at 10×) cost far less in S3 than on replicated SSDs, the source of truth must not share ClickHouse's failures, and reconciliation scans whole hours, which Cassandra (built for key lookups) does poorly. A short-TTL raw ClickHouse table is worth adding only for ad-hoc slicing.
+- **S3 writer: Kafka Connect, not Flink's FileSink.** The raw log must not depend on the job it checks.
+- **Reconciliation: ClickHouse reading S3, not Spark.** A run reads well under 1 TB, so Spark would be one more system for no gain.
+- **Query cache: Redis, not ClickHouse's query cache.** ClickHouse's is per server and gone when ClickHouse is down, exactly when the stale fallback needs it.
+- **Ad metadata: Postgres, not a NoSQL store.** It is small and relational (ads belong to advertisers), with no scale that needs NoSQL.
+
 ### Performance
 - **Redirect (p99 < 50 ms):** the target URL is in the token, so the redirect needs no lookup, and the wait for Kafka's ack is capped at its p99.9 (~20 ms), so a slow broker can't stall users.
 - **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
-- **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes; Redis rather than ClickHouse's per-server query cache, because it is shared and still answers when ClickHouse is down (the stale fallback).
+- **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes.
 
 ### Scalability (to 100k clicks/s)
 The Click and Query Services are stateless and scale out, Kafka takes only 30 MB/s at 10×, and minute rows (~2.5 GB/day) expire after 90 days. What needs work:
@@ -122,9 +132,8 @@ The Click and Query Services are stateless and scale out, Kafka takes only 30 MB
 | **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Idle capacity most of the time, which is cheaper than missing freshness for hours after every restart. |
 | **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Slower state access than in memory, but it fits and checkpoints incrementally. |
 | **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | Adds up to 5 s to freshness. Batching in Flink, not ClickHouse's `async_insert`, keeps flush timing under the job's control. |
-| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run. Flink's FileSink would avoid it, but the raw log must not depend on the job it checks. |
-| **Raw log size:** ~55 TB/year at 10×, kept for years. | Keep it in S3. | A ClickHouse table or Cassandra would cost far more on replicated SSDs, and the source of truth must not share ClickHouse's failures. A short-TTL raw ClickHouse table is worth adding only for ad-hoc slicing. |
-| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. Spark isn't needed: a run reads well under 1 TB. |
+| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run (why Kafka Connect: tech choices). |
+| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. |
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available** (multi-AZ; a write must reach 2 of 3 replicas), with no fallback. In a full outage redirects still work, and clicks unsent after the 5-min retry are dropped and unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
@@ -133,8 +142,6 @@ The Click and Query Services are stateless and scale out, Kafka takes only 30 MB
 - **ClickHouse:** 2 replicas per shard. On an error or a timeout (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Fault tolerance (exactly-once counting)
-- **Why dedup in Flink, not ClickHouse:** ClickHouse removes duplicates only when it merges parts, so exact counts would need `FINAL` or `uniqExact` over raw clicks on every query.
-
 | Failure | Effect | Handling |
 |---|---|---|
 | Duplicate click (producer retry, double click, user retry after a crash) | Counted twice | Idempotent producer, plus Flink dedup by impression_id |
