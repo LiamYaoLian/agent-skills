@@ -43,8 +43,9 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 ## 4. API
 - **FR1** `GET /click-redirect?token=<HMAC-signed {impression_id, ad_id, target_url, issued_at}> -> 302 Location: target_url`
   - Expired token: redirected, not counted. Bad signature: 400, since its URL can't be trusted.
-- **FR2** `GET /ads/{ad_id}/metrics?from&to&granularity=1m|1h|1d&timezone=America/New_York -> {buckets:[{bucket_start, clicks, final // reconciled}], stale // served from cache because ClickHouse timed out}`
-  - Own ads only; `timezone` defaults to the account's. Paginated past 10k buckets; 400 if the range is too long for the granularity.
+- **FR2** `GET /ads/{ad_id}/metrics?from&to&granularity=1m|1h|1d&timezone=America/New_York&cursor -> {buckets:[{bucket_start, clicks, final // reconciled}], next_cursor // next bucket_start, stale // served from cache because ClickHouse timed out}`
+  - Pages of up to 10k buckets. Cursor, not page number: each page is a sort-key range scan from the cursor, while a page number would make ClickHouse skip all earlier rows.
+  - Own ads only; `timezone` defaults to the account's. 400 if the range is too long for the granularity.
 
 ## 5. Database Schema
 | Store / table | Fields |
