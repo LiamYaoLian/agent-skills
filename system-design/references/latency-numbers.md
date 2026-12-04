@@ -6,6 +6,7 @@ Use for latency targets and back-of-envelope math. Remember orders of magnitude 
 1. Start from the user's or caller's budget (perception thresholds below, or the caller's timeout).
 2. Subtract what you don't control (client ↔ edge network).
 3. Add up the critical path from the tables below and check it fits. A sum of per-component p99s is a safe upper bound, not the end-to-end p99: percentiles don't add, so measure end to end.
+4. Say what one level stricter would cost.
 
 Fan-out amplifies tail latency: with 100 backends each slow 1% of the time, 1 − 0.99¹⁰⁰ ≈ 63% of requests hit at least one slow one.
 
