@@ -52,14 +52,14 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **S3** holds the raw click log as Parquet (a columnar file format): cheap, and the source of truth.
 - **ClickHouse** holds the aggregates: fast time-range scans.
 
-| Store / table | Fields | Key |
-|---|---|---|
-| Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
-| Kafka `clicks` | impression_id, ad_id, received_at (server time, UTC), ip, user_agent | partition key: impression_id (why: Scalability) |
-| S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset | one folder per date and hour (`date=2026-12-04/hour=13/`) |
-| ClickHouse `ad_clicks_1m` | ad_id, minute_ts (start of the UTC minute), clicks, version | ORDER BY (ad_id, minute_ts); partitioned by day; TTL 90 days |
-| ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, hour_ts / day_ts, clicks, version | rebuilt after reconciliation (aggregation step 4); kept for years |
-| ClickHouse `reconciled_hours` | hour_ts | hours are reconciled in order, so max(hour_ts) is the watermark |
+| Store / table | Fields |
+|---|---|
+| Postgres `ads` | ad_id (PK), advertiser_id (index), campaign_id, target_url, status |
+| Kafka `clicks` | impression_id (partition key; why: Scalability), ad_id, received_at (server time, UTC), ip, user_agent |
+| S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset. One folder per date and hour (`date=2026-12-04/hour=13/`) |
+| ClickHouse `ad_clicks_1m` | ad_id + minute_ts (sort key; minute_ts is the start of the UTC minute), clicks, version. Partitioned by day; TTL 90 days |
+| ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id + hour_ts / day_ts (sort key), clicks, version. Rebuilt after reconciliation (aggregation step 4); kept for years |
+| ClickHouse `reconciled_hours` | hour_ts (sort key). Hours are reconciled in order, so max(hour_ts) is the watermark |
 
 **version:** ClickHouse tables are ReplacingMergeTree (of the rows with the same key, the one with the highest version wins). Flink writes its emit time in ms; reconciliation writes its run time + 2^62. A reconciled row always wins, even over a later Kafka replay.
 
