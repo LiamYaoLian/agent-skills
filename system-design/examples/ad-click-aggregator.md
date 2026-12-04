@@ -45,11 +45,10 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
-- **Ad metadata: Postgres (SQL).** The data is small, relational (advertiser → campaign → ad) and edited in transactions, so SQL fits; NoSQL would add nothing at this size. The Click Service caches it.
-- **Aggregates: ClickHouse (SQL, columnar OLAP).** Queries are time-range scans with group-by and rollups, which SQL OLAP does natively; a NoSQL wide-column store like Cassandra would handle the point reads but leave every rollup and filter to the application. Upserts are idempotent (ReplacingMergeTree).
-- **Query cache: Redis (NoSQL key-value).** Cached dashboard results only need get/set with a TTL, so a key-value store fits; Redis over Memcached because its replicas keep the cache warm when a node fails.
-- **Click stream: Kafka.** An append-only log, not a database: the durable click buffer, retained 7 days so data can be replayed.
-- **Raw log: S3 (Parquet).** Object storage, the cheapest place for the source of truth that batch reconciliation scans.
+- **Postgres** holds ad metadata. It is small and relational, and the Click Service caches it.
+- **Kafka** is the durable click buffer, retained 7 days so data can be replayed.
+- **S3 (Parquet)** holds the raw click log, the source of truth for reconciliation.
+- **ClickHouse** holds the aggregates. Time-range scans and rollups are fast, and upserts are idempotent (ReplacingMergeTree).
 
 | Store / table | Fields | Key |
 |---|---|---|
