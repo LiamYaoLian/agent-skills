@@ -11,18 +11,18 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 ## 2. Non-Functional Requirements
 
 **Always required**
-| Requirement | Target | Why this level; cost of one level stricter |
-|---|---|---|
-| **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when downstream is down, then counted later. **Metrics: eventually consistent.** Recent minutes are marked *provisional*; counts become *final* after reconciliation. | A failed redirect loses the click and the user. A count that shows up 2 minutes late loses nothing. |
-| **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. | **Redirect:** the user waits on it. It uses p99 because traffic is high (10k/s), so p99 is stable, and a slow or failed redirect risks a billable click. p99 < 10 ms would need redirects served at the edge, with ad metadata replicated there and the Kafka write moved off the request path, which risks losing clicks. **Freshness:** advertisers tune campaigns within minutes, not seconds. ≤ 10 s would need sub-minute windows and more frequent checkpoints, at several times the stream-processing cost. **Query:** user-facing, called once per action, ~1k QPS, so p95. 1 s keeps the advertiser's train of thought. < 200 ms would need more precomputed rollups and all hot data in memory. |
-| **Scalability** | 10× peak (100k clicks/s) without a redesign. Minute data kept 90 days, rollups kept for years. | Big events (a Super Bowl ad) spike traffic. 100× would mean pre-provisioned idle capacity. |
+| Requirement | Target |
+|---|---|
+| **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when downstream is down, then counted later. **Metrics: eventually consistent.** Recent minutes are marked *provisional*; counts become *final* after reconciliation. |
+| **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. |
+| **Scalability** | 10× peak (100k clicks/s) without a redesign. Minute data kept 90 days, rollups kept for years. |
 
 **Picked**
-| Requirement | Target | Why this level; cost of one level stricter |
-|---|---|---|
-| **Availability** | Redirect 99.99%; metrics query 99.9% | Every minute the redirect is down, clicks are lost across all ads. 99.999% would need active-active multi-region with traffic shifts in seconds. Advertisers can retry a query, so 99.9% is enough for it. |
-| **Fault tolerance** | Every accepted click is counted **exactly once**, despite crashes and retries. | Absolute: clicks are billed, so a lost click or a double count is a billing error. |
-| **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. | Final: absolute. Provisional: making it exact would mean waiting for reconciliation, which breaks the freshness target. |
+| Requirement | Target |
+|---|---|
+| **Availability** | Redirect 99.99%; metrics query 99.9% |
+| **Fault tolerance** | Every accepted click is counted **exactly once**, despite crashes and retries. |
+| **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
 
 **Not prioritized:**
 - **Durability:** covered under fault tolerance. Kafka uses RF=3, and the raw log in S3 is the source of truth.
@@ -41,7 +41,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 
 ## 4. API
 | Endpoint | FR | Notes |
-|---|---|---|
+|---|---|
 | `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An invalid or expired token is still redirected but not counted. |
 | `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
@@ -52,7 +52,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **ClickHouse** holds the aggregates. Time-range scans and rollups are fast, and upserts are idempotent (ReplacingMergeTree).
 
 | Store / table | Fields | Key |
-|---|---|---|
+|---|---|
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
 | Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id for hot ads |
 | S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour |
@@ -134,7 +134,7 @@ flowchart LR
 
 ### Fault tolerance (exactly-once counting)
 | Failure | Effect without handling | Handling |
-|---|---|---|
+|---|---|
 | Producer retry after a lost ack | Duplicate event | Idempotent producer, plus Flink dedup by impression_id |
 | User clicks twice, or retries after a slow redirect | Duplicate event | Same impression_id, deduped |
 | Click Service crash after the Kafka ack, before the 302 | User retries | The retry is deduped |
