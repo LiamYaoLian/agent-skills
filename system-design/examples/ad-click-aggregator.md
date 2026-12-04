@@ -13,7 +13,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when downstream is down, then counted later. **Metrics: eventually consistent.** Recent minutes are marked *provisional*; counts become *final* after reconciliation. |
+| **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when Flink or ClickHouse is down, then counted later. **Metrics: eventually consistent.** Recent minutes are marked *provisional*; counts become *final* after reconciliation. |
 | **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. |
 
 **Picked**
@@ -64,7 +64,6 @@ flowchart LR
   U[User] --> CS[Click Service]
   CS -->|302| ADV[Advertiser site]
   CS --> K[(Kafka clicks)]
-  CS -.->|Kafka down| SP[(Local disk spool)]
   K --> F[Flink<br/>dedup + 1-min windows]
   F --> CH[(ClickHouse<br/>1m / 1h / 1d)]
   K --> S3[(S3 raw log)]
@@ -84,7 +83,7 @@ flowchart LR
 **FR1 Click and redirect** (`GET /c?t=…`)
 1. The Click Service verifies the HMAC and expiry (24 h).
 2. It looks up `target_url` from its local cache, falling back to Postgres.
-3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out or Kafka is down, it writes the event to the local disk spool and replays it later.
+3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out, it redirects anyway and the producer keeps retrying in the background.
 4. It returns `302` to `target_url`, whether or not the click was counted.
 
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
@@ -102,7 +101,7 @@ flowchart LR
 ## 8. Deep Dive
 
 ### Consistency vs. availability
-- **Redirect:** depends only on the token and the local ad cache. Kafka, Flink and ClickHouse can all be down and redirects still work.
+- **Redirect:** depends only on the token and the local ad cache. Flink and ClickHouse can be down and redirects still work.
 - **Two levels of consistency for counts:**
   - **Provisional** counts come from the stream within 2 minutes.
   - **Final** counts come from the batch recount of the raw log.
@@ -125,10 +124,9 @@ flowchart LR
 - **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
-- **Redirect is isolated from the pipeline:**
-  - **Kafka down:** clicks go to the local disk spool, which holds about 6 hours. The spool is replayed after Kafka recovers, still deduped by impression_id.
-  - **Postgres down:** the local cache keeps serving, since target URLs rarely change. A cache miss while Postgres is down returns 503. This is rare, because hot ads are always cached.
-- **Deployment:** multi-AZ for both the Click Service and Kafka. Kafka uses RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed).
+- **Kafka is assumed highly available:** multi-AZ, RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed). The design has no fallback for a full Kafka outage.
+- **Postgres down:** the local cache keeps serving, since target URLs rarely change. A cache miss while Postgres is down returns 503. This is rare, because hot ads are always cached.
+- **Click Service:** stateless, multi-AZ behind the load balancer.
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
 
 ### Fault tolerance (exactly-once counting)
@@ -137,7 +135,7 @@ flowchart LR
 | Producer retry after a lost ack | Duplicate event | Idempotent producer, plus Flink dedup by impression_id |
 | User clicks twice, or retries after a slow redirect | Duplicate event | Same impression_id, deduped |
 | Click Service crash after the Kafka ack, before the 302 | User retries | The retry is deduped |
-| Host crash with clicks spooled but not yet fsynced | ≤ 10 ms of clicks lost | Group fsync every 10 ms. This only affects clicks that went to the spool (Kafka slower than its p99.9, or down), which is an accepted, documented risk. |
+| Click Service crash while a produce is still being retried (ack slower than Kafka's p99.9) | Those few clicks lost | Accepted: it needs a host crash inside a window of well under a second, on the rare slow ack. |
 | Flink crash | Replays events since the last checkpoint | Kafka offsets, dedup state and window state restore together. Re-emitted windows overwrite the same (ad_id, minute) row; totals are never added twice. |
 | ClickHouse write fails | Window result missing | Retry with backoff and jitter. After 5 failures the job restarts from its checkpoint (nothing lost; Kafka keeps the data). Alert when lag > 5 min. |
 | Malformed event | Job crash loop | Send it to a DLQ (dead-letter queue) topic and alert. |
