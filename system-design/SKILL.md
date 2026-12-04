@@ -5,7 +5,7 @@ description: Write a concise system design doc (requirements, constraints, API, 
 
 # System Design Doc
 
-Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on.
+Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on. The first time a term, abbreviation or parameter appears that a reader may not know (e.g. `tz`, `dt/hour`, RF=3, watermark), gloss it in a few words in parentheses; don't explain it again later.
 
 ## 1. Functional Requirements
 Numbered list (FR1, FR2, …) of what users can do. Core features only; put anything else under "Out of scope".
