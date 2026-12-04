@@ -15,7 +15,6 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 |---|---|
 | **Consistency vs. availability** | **Redirect: AP.** It never waits on counting. **Ingestion: AP.** Clicks are accepted even when downstream is down, then counted later. **Metrics: eventually consistent.** Recent minutes are marked *provisional*; counts become *final* after reconciliation. |
 | **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. |
-| **Scalability** | 10× peak (100k clicks/s) without a redesign. Minute data kept 90 days, rollups kept for years. |
 
 **Picked**
 | Requirement | Target |
@@ -37,6 +36,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **Raw click event:** ~300 B (IDs, timestamp, IP, user agent).
 - **Queries:** ~1k QPS from advertiser dashboards.
 - **Retention:** minute-level metrics for 90 days; hourly and daily for years.
+- **Growth:** design for 10× peak (100k clicks/s) without a redesign.
 
 ## 4. API
 | Endpoint | FR | Notes |
