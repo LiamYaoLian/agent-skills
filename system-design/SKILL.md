@@ -52,3 +52,4 @@ Reread the doc as a reviewer and fix what fails:
 2. **Tradeoffs:** for each technology choice, the main alternative and why not, in one line.
 3. **Clarity:** each step says how it happens, not just what (e.g. how events are batched, what happens on a cache miss), and a newcomer could follow every name.
 4. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
+5. **Brevity:** fixes for 1–4 add the conclusion, not the working. State each fact once and refer back to it. Give each bottleneck and tradeoff in one line with the number that decides it. Drop config parameter names, arithmetic steps and rare edge cases unless a decision depends on them.
