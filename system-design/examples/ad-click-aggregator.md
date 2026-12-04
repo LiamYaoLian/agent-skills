@@ -27,7 +27,6 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **Durability:** Kafka keeps 3 replicas; the raw log in S3 is the source of truth.
 - **Audit:** the raw clicks in S3 settle billing disputes.
 - **Security:** advertisers see only their own ads. Click tokens are HMAC-signed (a keyed hash), so they can't be forged or pointed at another site.
-- **Fairness:** per-advertiser query rate limits.
 - **Low cost:** aggregates are small, and the raw log is ~15 GB/day compressed.
 
 ## 3. Constraints
@@ -81,7 +80,7 @@ flowchart LR
 **FR1 Click and redirect** (`GET /click-redirect?token=…`)
 1. The Click Service verifies the HMAC and the 24-h expiry. `target_url` is in the token, so there is no lookup.
 2. It produces the click to Kafka (`acks=all`, idempotent producer, so retries don't duplicate), waiting for the ack up to Kafka's p99.9 (~20 ms); past that it redirects anyway while the producer retries in the background for up to 5 min.
-3. It returns `302` to `target_url`, whether or not the click was counted.
+3. It returns `302` to `target_url`, counted or not.
 
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
 1. The Query Service checks that the caller owns the ad (ownership cached in memory for 5 min).
@@ -92,7 +91,7 @@ flowchart LR
 
 **Aggregation pipeline** (keeps FR2 fresh)
 1. Flink keys by impression_id and keeps the first click per impression for 24 h. One impression's clicks share a Kafka partition, so this is the lowest-offset click.
-2. It counts in 1-minute event-time windows (by when the click happened), in two stages so a hot ad isn't one hot key (see Scalability). The watermark trails by 30 s; clicks up to 5 min late still update their window, and later ones are left to reconciliation.
+2. It counts in 1-minute event-time windows (by when the click happened), in two stages so a hot ad isn't one hot key (see Scalability). A window first emits 30 s after its minute ends (the watermark), so a click shows within ~1.5 min. After that, a click up to 5 min late (e.g. after a producer retry) still updates the window, which emits its new total; later ones are left to reconciliation.
 3. Each window emits its **full total** for (ad_id, minute), upserted into ClickHouse in batches: one INSERT every 5 s or 50k rows. The sink skips days already in `reconciled_days`.
 4. Reconciliation, SQL in ClickHouse over the S3 files (`s3()`), is a second implementation, so a stream bug shows up as a mismatch. At 00:30 UTC it recounts day D, whose clicks are all in S3 and past Flink's watermark by then. It keeps the lowest-offset click per impression, skipping impressions seen in the last 24 h of D−1, writes the counts to a staging table, and alerts if the day's total differs from the stream's by more than 0.1%. It then swaps day D's `_1m` partition for the staging table, rebuilds D's `_1h` and `_1d` rows from `_1m` (not materialized views, which would add every upsert again), and records D in `reconciled_days`.
 
@@ -104,7 +103,7 @@ flowchart LR
 ## 8. Deep Dive
 
 ### Component tech choices
-- **Click buffer: Kafka, not writing straight to ClickHouse.** A durable 7-day log lets Flink, the S3 sink and replays each read every click, and redirects keep working while they are down.
+- **Click buffer: Kafka, not writing straight to ClickHouse.** A durable 7-day log lets Flink, the S3 sink and replays each read every click on their own.
 - **Stream processing: Flink, not dedup in ClickHouse.** ClickHouse removes duplicates only when it merges parts, so exact counts would need `FINAL` or `uniqExact` over raw clicks on every query.
 - **Aggregates: ClickHouse, not Cassandra or Druid/Pinot.** Cassandra has no group-by, so rollups and timezone sums would move into application code. Druid and Pinot fit the queries too, but ClickHouse can also read S3 and swap partitions in SQL, so reconciliation needs no other system.
 - **Raw log: S3, not ClickHouse or Cassandra.** Years of raw clicks (~55 TB/year at 10×) cost far less in S3 than on replicated SSDs, the source of truth must not share ClickHouse's failures, and Cassandra is built for key lookups, not day-long scans.
@@ -150,7 +149,7 @@ Stateless services scale out, Kafka takes only 30 MB/s at 10×, and minute rows 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, spreading its clicks over all partitions. Flink counts by (ad_id, hash(impression_id) mod 16), then sums by ad_id. | Key by ad_id and salt only hot ads: it needs a current hot-ads list, and event-time windows need no per-ad order. |
-| **Backlog after a Flink outage.** | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Autoscale Flink on lag: rescaling restarts the job and takes minutes, adding delay just when the backlog builds. |
+| **Backlog after a Flink outage.** | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min. | Autoscale Flink on lag: rescaling restarts the job and takes minutes, adding delay just when the backlog builds. |
 | **Dedup state:** ~80 GB at 10×. | RocksDB on local SSD, sharded by impression_id. | The JVM heap: ~80 GB of heap means long GC pauses and slow checkpoints. |
 | **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would decide flush timing, and so freshness. |
 | **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), compacted hourly. | The Click Service writing to S3 directly: S3 latency and errors would land on the redirect path. |
