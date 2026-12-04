@@ -11,8 +11,13 @@ Write the doc with exactly these sections, in this order. Be concise: bullets an
 Numbered list (FR1, FR2, …) of what users can do. Core features only; put anything else under "Out of scope".
 
 ## 2. Non-Functional Requirements
-Pick only the 3–5 that matter most for this system, each with a target number where possible (e.g. p99 < 200 ms, 99.99% available).
-Candidates: consistency vs. availability tradeoff, correctness, fault tolerance, durability, latency, scalability, audit, security, fairness, low cost. The ones that overlap:
+Always required (never "not prioritized"):
+- **Consistency vs. availability**: for each FR or kind of data, which wins during a network partition and why, and the consistency level (strong, read-your-writes, eventual). It often differs per operation, e.g. reads AP, unique-ID creation CP.
+- **Performance**: latency for online paths (e.g. p99 < 200 ms); throughput, freshness or completion time for batch/async paths (e.g. nightly job done in 2 h).
+- **Scalability**: the growth to handle (e.g. 10× peak QPS, 5 years of data) without a redesign.
+
+Then pick only the 1–3 others that matter most for this system. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). For each target, say why this level and what one level stricter would cost (e.g. 99.9% → 99.99% means ~43 → ~4 min downtime/month, which needs automated failover and often multi-region). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
+Candidates: availability, correctness, fault tolerance, durability, audit, security, fairness, low cost. The ones that overlap:
 - **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
 - **Fault tolerance**: results stay right when components fail (partial failures, no double-apply, no lost work). Pick it over availability when a wrong result is worse than downtime.
 - **Correctness**: results are right even with no failures (concurrency, business rules).
@@ -36,6 +41,6 @@ A Mermaid `flowchart` showing clients, gateways, services, queues, caches, and s
 For each FR: the API call that starts it, then the request path as numbered steps (or a Mermaid `sequenceDiagram` if it involves async steps), naming the components and data it touches.
 
 ## 8. Deep Dive
-One subsection per non-functional requirement chosen in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
+One subsection per always-required item (for consistency vs. availability: how each operation gets its consistency level), then one per requirement picked in section 2, titled with that requirement. In each, explain how the design meets its target and what tradeoff it costs. Pull in whichever of these apply to that requirement, for example:
 - **Failure modes** (e.g. under correctness, fault tolerance, durability): race conditions (and the lock/version/transaction that prevents them), partial failures, downstream timeouts, retries (backoff + jitter), idempotency (keys, dedup), and what happens after max retries (DLQ, alert, compensation, manual repair).
-- **Scaling bottlenecks** (e.g. under scalability, latency, low cost): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
+- **Scaling bottlenecks** (e.g. under scalability, performance, low cost): the first thing to break as load grows (hot keys/partitions, DB writes, fan-out, a single coordinator) and the fix (sharding, caching, batching, async, replicas).
