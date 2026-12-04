@@ -26,7 +26,7 @@ Candidates: availability, correctness, fault tolerance, durability, audit, secur
 End with: **Not prioritized:** every candidate you didn't pick, each with a few words on why ("covered under X" is fine). Each candidate appears exactly once, chosen or not.
 
 ## 3. Constraints
-Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, and fixed limits (budget, existing tech, regulations, third-party SLAs).
+Scale (DAU, QPS read/write, peak), data size and growth, back-of-envelope math, and fixed limits (budget, existing tech, regulations, third-party SLAs). For latency budgets and per-operation costs, use [references/latency-numbers.md](references/latency-numbers.md).
 
 ## 4. API
 One line per endpoint, mapped to its FR: method and path (or RPC name), key request fields, response, and notable headers or behavior (auth, pagination, idempotency key, error codes).
