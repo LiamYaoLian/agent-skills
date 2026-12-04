@@ -135,6 +135,7 @@ flowchart LR
   - **Sink memory:** an open file buffers up to 5 min or 400k records. At 10× that is ~120 MB raw per open file, and near an hour boundary a partition has two open (current and previous hour), so ≤ ~15 GB across the Connect cluster. `flush.size` is what caps it.
   - **Throughput:** 10× is 30 MB/s raw, mostly Parquet-encoding CPU; the sink scales out to 64 tasks, one per Kafka partition. Hot ads are salted, so no task gets a much larger share.
   - **Small files:** at today's rate a 5-min file is only ~3.5 MB compressed, so the hourly compaction keeps reconciliation scanning ~5 files per hour instead of ~770.
+- **Why ClickHouse reads S3 instead of Spark:** the batch input is small (~15 GB/day compressed, ~150 GB at 10×), so a separate Spark cluster would add a system to run without being needed. ClickHouse can read the Parquet files directly and write corrections into its own tables in one SQL statement. Spark would be worth it only if raw clicks also fed large analytics or ML jobs.
 - **Reconciliation on the serving cluster:** an hourly run reads ~600 MB compressed and the nightly run ~15 GB (~150 GB at 10×). Both run with capped threads and memory (`max_threads`, `max_memory_usage`), and the nightly run is scheduled off-peak, so dashboard queries keep their latency.
 
 ### Availability (redirect 99.99%, query 99.9%)
