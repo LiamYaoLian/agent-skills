@@ -68,7 +68,7 @@ flowchart LR
   F --> CH[(ClickHouse<br/>1m / 1h / 1d)]
   K --> KC[Kafka Connect S3 sink<br/>batched Parquet files]
   KC --> S3[(S3 raw log)]
-  S3 --> B[Spark reconciliation<br/>hourly + nightly]
+  S3 --> B[Reconciliation SQL<br/>ClickHouse reads S3<br/>hourly + nightly]
   B --> CH
   A[Advertiser] --> QS[Query Service]
   QS --> RC[(Redis cache)]
@@ -78,7 +78,7 @@ flowchart LR
 - **Click Service:** stateless, with no database. Verifies the token, logs the click, and redirects to the URL inside the token.
 - **Flink:** dedups by impression_id, then counts clicks in 1-minute event-time windows (bucketed by when the click happened, not when it was processed).
 - **Kafka Connect S3 sink:** batches raw clicks into Parquet files in S3 (see the raw-log pipeline below).
-- **Spark:** recomputes counts from S3 and corrects ClickHouse, which turns provisional counts final.
+- **Reconciliation:** scheduled SQL in ClickHouse that reads the Parquet files straight from S3 (`s3()` table function), recomputes counts and corrects the aggregates, which turns provisional counts final. It is a separate implementation from the Flink job, so a bug in the stream still shows up as a mismatch.
 - **Query Service:** checks authorization, picks the rollup table, and caches recent results for 30 s.
 
 ## 7. How Each Functional Requirement Works
@@ -98,13 +98,13 @@ flowchart LR
 1. Flink keys by impression_id and drops any impression already seen (keyed state with a 24 h TTL).
 2. It keys by ad_id and counts in 1-minute tumbling **event-time** windows. The watermark (the point after which a window counts as complete) trails by 30 s, and events up to 5 minutes late are still accepted.
 3. Each window emits the **full total** for (ad_id, minute), which is upserted into ClickHouse. Events later than 5 minutes are dropped from the stream; the S3 sink has them anyway, so reconciliation counts them.
-4. Spark recomputes from S3 hourly for recent data and nightly for the full previous day. Hour H is recomputed at about H+1:15, once the sink's committed offsets show every click up to H+1:05 (5 min lateness plus 5 min file rotation) is in S3. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
+4. Reconciliation recomputes from S3 hourly for recent data and nightly for the full previous day, applying the same rule as Flink: per impression, keep the earliest click and count it in that click's minute. Hour H is recomputed at about H+1:15, once the sink's committed offsets show every click up to H+1:05 (5 min lateness plus 5 min file rotation) is in S3. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
 
 **Raw-log pipeline** (feeds reconciliation)
 1. Kafka Connect runs up to 64 sink tasks, one per Kafka partition at most (each partition is read by a single task, so extra tasks would sit idle). Each task buffers clicks per partition and per hour folder. The folder comes from `received_at`, so a late click lands in its own hour.
 2. A file closes after 5 min of record time (`rotate.interval.ms`) or 400k records (~120 MB raw, `flush.size`), whichever comes first, and is uploaded as Parquet.
 3. Kafka offsets are committed only after the upload. File names are `clicks+<partition>+<start offset>.parquet`, so a replay after a crash rewrites the same files: no loss and no duplicates. Files are never cut by wall-clock time (`rotate.schedule.interval.ms`): a replay runs at another time and speed, so it would cut at different offsets, and a file from the first run whose start offset the replay never reproduces would stay in S3 and duplicate records.
-4. An hourly Spark job compacts each hour folder into ~128 MB files.
+4. An hourly ClickHouse job compacts each hour folder into ~128 MB files (`INSERT INTO FUNCTION s3(…) SELECT * FROM s3(…)`).
 
 ## 8. Deep Dive
 
@@ -135,6 +135,7 @@ flowchart LR
   - **Sink memory:** an open file buffers up to 5 min or 400k records. At 10× that is ~120 MB raw per open file, and near an hour boundary a partition has two open (current and previous hour), so ≤ ~15 GB across the Connect cluster. `flush.size` is what caps it.
   - **Throughput:** 10× is 30 MB/s raw, mostly Parquet-encoding CPU; the sink scales out to 64 tasks, one per Kafka partition. Hot ads are salted, so no task gets a much larger share.
   - **Small files:** at today's rate a 5-min file is only ~3.5 MB compressed, so the hourly compaction keeps reconciliation scanning ~5 files per hour instead of ~770.
+- **Reconciliation on the serving cluster:** an hourly run reads ~600 MB compressed and the nightly run ~15 GB (~150 GB at 10×). Both run with capped threads and memory (`max_threads`, `max_memory_usage`), and the nightly run is scheduled off-peak, so dashboard queries keep their latency.
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available:** multi-AZ, 3 replicas per message, and a write must reach 2 of them (`min.insync.replicas=2`). The design has no fallback for a full Kafka outage. If one happens, redirects still work, and the producer retries each click for up to 5 min. Its 32 MB buffer (`buffer.memory`) would hold ~9 min at ~200 clicks/s per host across ~50 hosts, so the retry budget runs out first. Clicks still unsent after 5 min are dropped and go unbilled (see the fault tolerance table). Undercounting favors advertisers, so this is accepted for a rare event.
@@ -143,7 +144,7 @@ flowchart LR
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
 
 ### Fault tolerance (exactly-once counting)
-- **Why dedup in Flink, not ClickHouse:** ClickHouse's ReplacingMergeTree drops duplicate rows only during background merges, while materialized views aggregate rows as soon as they're inserted, so a duplicate click would already be counted. Exact counts would then need `FINAL` or `uniqExact` over raw clicks at query time, which is slow at billions of rows. Flink drops duplicates before counting, so ClickHouse only stores totals.
+- **Why dedup in Flink, not ClickHouse:** ClickHouse's ReplacingMergeTree drops duplicate rows only during background merges, while materialized views aggregate rows as soon as they're inserted, so a duplicate click would already be counted. Exact counts would then need `FINAL` or `uniqExact` over raw clicks on every dashboard query, which is slow at billions of rows. Flink drops duplicates before counting, so ClickHouse only stores totals. Reconciliation does dedup raw clicks in ClickHouse, but only once per hour or night, in batch, where that cost is fine.
 
 | Failure | Effect without handling | Handling |
 |---|---|---|
