@@ -29,15 +29,14 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 - **Audit:** the raw clicks retained in S3 settle billing disputes. No separate audit trail.
 - **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed. Fraud ML is out of scope.
 - **Fairness:** per-advertiser rate limits on queries.
-- **Low cost:** aggregates are small, and the compressed raw log is about 15 GB/day in S3.
+- **Low cost:** aggregates are small, and the raw log is 200M × 300 B ≈ 60 GB/day, ~15 GB/day compressed in S3.
 
 ## 3. Constraints
-- **Ads:** 10M active ads. **Clicks:** 10k/s peak, about 2k/s on average, so ~200M clicks/day.
-- **Raw click event:** ~300 B (IDs, timestamp, IP, user agent). That is ~60 GB/day, or ~15 GB/day compressed in S3.
-- **Kafka:** 10× peak is 100k/s × 300 B = 30 MB/s, which is small for Kafka.
-- **Minute aggregates:** at most one row per (ad, minute) that had clicks. That is at most 200M rows/day; realistically ~50M × ~50 B ≈ 2.5 GB/day. One ad over 30 days is at most 43,200 minute rows.
-- **Dedup state:** 24 h × 200M clicks × ~40 B ≈ 8 GB, spread across the Flink cluster.
-- **Query load:** ~1k QPS from dashboards.
+- **Ads:** 10M active ads.
+- **Clicks:** 10k/s peak, ~2k/s average (~200M/day).
+- **Raw click event:** ~300 B (IDs, timestamp, IP, user agent).
+- **Queries:** ~1k QPS from advertiser dashboards.
+- **Retention:** minute-level metrics for 90 days; hourly and daily for years.
 
 ## 4. API
 | Endpoint | FR | Notes |
@@ -116,14 +115,14 @@ flowchart LR
 - **Query:** reads are pre-aggregated, so 30 days at 1-minute granularity is at most 43k rows from one sort-key range. Longer ranges read rollups. Dashboard refreshes hit the Redis cache (30 s).
 
 ### Scalability (to 100k clicks/s)
-- **Stateless and partitioned:** the Click Service and Query Service scale horizontally. Kafka needs 64+ partitions, and Flink parallelism matches the partition count.
+- **Stateless and partitioned:** the Click Service and Query Service scale horizontally. At 10× peak, Kafka ingests 100k/s × 300 B = 30 MB/s, which is small for Kafka, so partitions (64+) are sized for Flink parallelism, not bandwidth.
 - **Bottleneck 1: hot ad.** One ad at 50k clicks/s lands on one Kafka partition and one Flink subtask. Following that key through every tier:
   - **Kafka:** hot ads (from a hot-ads list or a detected rate) get a salted key, `ad_id#(hash(impression_id) mod N)`, so their clicks spread across N partitions. Dedup stays correct because it is keyed by impression_id, not ad_id.
   - **Flink:** two-phase aggregation. Each salted key is counted per minute, then a second stage sums the counts by ad_id. The second stage sees only N rows per ad per minute.
   - **ClickHouse:** still one row per (ad, minute), so there is no write hotspot.
   - **Query:** the Redis cache absorbs dashboard traffic for a popular ad.
 - **Bottleneck 2: catching up after Flink stops.** While Flink is down, Kafka keeps filling. When Flink restarts, it must process the backlog and keep up with new clicks at the same time. Provisioning it at 3× peak throughput clears a 10-minute outage in about 5 minutes. With 7 days of Kafka retention, no outage loses data.
-- **Bottleneck 3: state and storage growth.** At 10×, dedup state grows to ~80 GB, which Flink keeps in RocksDB on SSD, sharded by impression_id. Minute rows expire after 90 days, and only the rollups grow without limit.
+- **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Redirect is isolated from the pipeline:**
