@@ -24,9 +24,9 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
 
 **Not prioritized:**
-- **Durability:** covered under fault tolerance. Kafka uses RF=3, and the raw log in S3 is the source of truth.
+- **Durability:** covered under fault tolerance. Kafka uses RF=3 (each message stored on 3 brokers), and the raw log in S3 is the source of truth.
 - **Audit:** the raw clicks retained in S3 settle billing disputes. No separate audit trail.
-- **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed. Fraud ML is out of scope.
+- **Security:** advertisers can only see their own ads, and click tokens are HMAC-signed (a keyed hash, so they can't be forged). Fraud ML is out of scope.
 - **Fairness:** per-advertiser rate limits on queries.
 - **Low cost:** aggregates are small, and the raw log is 200M × 300 B ≈ 60 GB/day, ~15 GB/day compressed in S3.
 
@@ -42,20 +42,20 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Endpoint | FR | Notes |
 |---|---|---|
 | `GET /c?t=<token>` | FR1 | The token is signed when the ad is served: `{impression_id, ad_id, issued_at}` plus an HMAC. Returns `302 Location: target_url`. An invalid or expired token is still redirected but not counted. |
-| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
+| `GET /ads/{ad_id}/metrics?from&to&granularity=1m\|1h\|1d&tz` | FR2 | `tz`: IANA timezone (e.g. `America/New_York`) that sets where hour and day buckets start; defaults to the account's timezone. Advertiser auth, own ads only. Returns `{buckets:[{ts, clicks, final: bool}]}`. Paginated past 10k buckets. 400 if the range is too long for the granularity. |
 
 ## 5. Database Schema
 - **Postgres** holds ad metadata. It is small and relational, and the Click Service caches it.
 - **Kafka** is the durable click buffer, retained 7 days so data can be replayed.
-- **S3 (Parquet)** holds the raw click log, the source of truth for reconciliation.
-- **ClickHouse** holds the aggregates. Time-range scans and rollups are fast, and upserts are idempotent (ReplacingMergeTree).
+- **S3 (Parquet, a columnar file format)** holds the raw click log, the source of truth for reconciliation.
+- **ClickHouse** holds the aggregates. Time-range scans and rollups (pre-summed hourly and daily totals) are fast, and upserts are idempotent (ReplacingMergeTree: a later row with the same key replaces the earlier one).
 
 | Store / table | Fields | Key |
 |---|---|---|
 | Postgres `ads` | ad_id, advertiser_id, campaign_id, target_url, status | PK ad_id; index on advertiser_id |
-| Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id for hot ads |
-| S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour |
-| ClickHouse `ad_clicks_1m` | ad_id, minute_ts, clicks, version | ORDER BY (ad_id, minute_ts); partitioned by day; TTL 90 days |
+| Kafka `clicks` | impression_id, ad_id, ts (server receive time, UTC), ip, user_agent | partition key: ad_id, or a salted ad_id (ad_id plus a small suffix, to spread one ad over several partitions) for hot ads |
+| S3 `raw_clicks` | same fields as Kafka | partitioned by dt/hour (one folder per date and hour, e.g. `dt=2026-12-04/hour=13`) |
+| ClickHouse `ad_clicks_1m` | ad_id, minute_ts, clicks, version | ORDER BY (ad_id, minute_ts) (the sort key); partitioned by day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id, ts, clicks | rollups built from `_1m`; kept for years |
 
 ## 6. High-Level Architecture
@@ -76,7 +76,7 @@ flowchart LR
   CS --> PG[(Postgres ads<br/>cached locally)]
 ```
 - **Click Service:** stateless. Verifies the token, logs the click, and redirects.
-- **Flink:** dedups by impression_id, then counts clicks in 1-minute event-time windows.
+- **Flink:** dedups by impression_id, then counts clicks in 1-minute event-time windows (bucketed by when the click happened, not when it was processed).
 - **Spark:** recomputes counts from S3 and corrects ClickHouse, which turns provisional counts final.
 - **Query Service:** checks authorization, picks the rollup table, and caches recent results for 30 s.
 
@@ -84,7 +84,7 @@ flowchart LR
 **FR1 Click and redirect** (`GET /c?t=…`)
 1. The Click Service verifies the HMAC and expiry (24 h).
 2. It looks up `target_url` from its local cache, falling back to Postgres.
-3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`, idempotent producer) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out or Kafka is down, it writes the event to the local disk spool and replays it later.
+3. It produces `{impression_id, ad_id, ts}` to Kafka (`acks=all`: acknowledged only once all in-sync replicas have it; idempotent producer: Kafka drops the producer's own retried duplicates) and waits for the ack up to Kafka's measured p99.9 (est. ~20 ms). If the wait times out or Kafka is down, it writes the event to the local disk spool and replays it later.
 4. It returns `302` to `target_url`, whether or not the click was counted.
 
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
@@ -95,7 +95,7 @@ flowchart LR
 
 **Aggregation pipeline** (keeps FR2 fresh)
 1. Flink keys by impression_id and drops any impression already seen (keyed state with a 24 h TTL).
-2. It keys by ad_id and counts in 1-minute tumbling **event-time** windows. The watermark trails by 30 s, and events up to 5 minutes late are still accepted.
+2. It keys by ad_id and counts in 1-minute tumbling **event-time** windows. The watermark (the point after which a window counts as complete) trails by 30 s, and events up to 5 minutes late are still accepted.
 3. Each window emits the **full total** for (ad_id, minute), which is upserted into ClickHouse. Events later than 5 minutes go to S3 and are picked up by reconciliation.
 4. Spark recomputes from S3 hourly for recent data and nightly for the full previous day. It overwrites any bucket that differs, marks the bucket final, and alerts if the difference is above 0.1%.
 
@@ -122,13 +122,13 @@ flowchart LR
   - **ClickHouse:** still one row per (ad, minute), so there is no write hotspot.
   - **Query:** the Redis cache absorbs dashboard traffic for a popular ad.
 - **Bottleneck 2: catching up after Flink stops.** While Flink is down, Kafka keeps filling. When Flink restarts, it must process the backlog and keep up with new clicks at the same time. Provisioning it at 3× peak throughput clears a 10-minute outage in about 5 minutes. With 7 days of Kafka retention, no outage loses data.
-- **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
+- **Bottleneck 3: state and storage growth.** Dedup state is 24 h × 200M clicks × ~40 B ≈ 8 GB today and ~80 GB at 10×, which Flink keeps in RocksDB (an embedded on-disk key-value store) on SSD, sharded by impression_id. Minute rows are at most one per (ad, minute) with clicks, realistically ~50M/day × ~50 B ≈ 2.5 GB/day; they expire after 90 days, and only the rollups grow without limit.
 
 ### Availability (redirect 99.99%, query 99.9%)
 - **Redirect is isolated from the pipeline:**
   - **Kafka down:** clicks go to the local disk spool, which holds about 6 hours. The spool is replayed after Kafka recovers, still deduped by impression_id.
   - **Postgres down:** the local cache keeps serving, since target URLs rarely change. A cache miss while Postgres is down returns 503. This is rare, because hot ads are always cached.
-- **Deployment:** multi-AZ for both the Click Service and Kafka. Kafka uses RF=3 and `min.insync.replicas=2`.
+- **Deployment:** multi-AZ for both the Click Service and Kafka. Kafka uses RF=3 and `min.insync.replicas=2` (a write must reach 2 replicas to succeed).
 - **Query:** ClickHouse keeps 2 replicas per shard. If a ClickHouse query exceeds its p99.9 (the Query Service's timeout), the Query Service serves cached results marked stale, rather than failing.
 
 ### Fault tolerance (exactly-once counting)
@@ -140,7 +140,7 @@ flowchart LR
 | Host crash with clicks spooled but not yet fsynced | ≤ 10 ms of clicks lost | Group fsync every 10 ms. This only affects clicks that went to the spool (Kafka slower than its p99.9, or down), which is an accepted, documented risk. |
 | Flink crash | Replays events since the last checkpoint | Kafka offsets, dedup state and window state restore together. Re-emitted windows overwrite the same (ad_id, minute) row; totals are never added twice. |
 | ClickHouse write fails | Window result missing | Retry with backoff and jitter. After 5 failures the job restarts from its checkpoint (nothing lost; Kafka keeps the data). Alert when lag > 5 min. |
-| Malformed event | Job crash loop | Send it to a DLQ topic and alert. |
+| Malformed event | Job crash loop | Send it to a DLQ (dead-letter queue) topic and alert. |
 | Event later than the 5 min allowed lateness | Missing from provisional counts | Goes to S3; counted by reconciliation. |
 
 The final backstop for every row in this table is the hourly and nightly recount from S3. If the stream has any bug, the counts still converge to the raw log.
