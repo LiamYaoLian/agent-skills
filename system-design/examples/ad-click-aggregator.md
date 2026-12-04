@@ -118,23 +118,6 @@ flowchart LR
 - **Query cache: Redis, not ClickHouse's query cache.** ClickHouse's is per server and gone when ClickHouse is down, exactly when the stale fallback needs it.
 - **Ad metadata: Postgres, not a NoSQL store.** It is small and relational (ads belong to advertisers), with no scale that needs NoSQL.
 
-### Performance
-- **Redirect (p99 < 50 ms):** the target URL is in the token, so the redirect needs no lookup, and the wait for Kafka's ack is capped at its p99.9 (~20 ms), so a slow broker can't stall users.
-- **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
-- **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes.
-
-### Scalability (to 100k clicks/s)
-The Click and Query Services are stateless and scale out, Kafka takes only 30 MB/s at 10×, and minute rows (~2.5 GB/day) expire after 90 days. What needs work:
-
-| Issue | Resolution | Tradeoff / why |
-|---|---|---|
-| **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, so its clicks spread over all partitions. Flink counts in two stages: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. | One extra Flink stage. Keying by ad_id and salting hot ads would need a hot-ads list, and nothing needs per-ad order, since windows use event time. |
-| **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Idle capacity most of the time, which is cheaper than missing freshness for hours after every restart. |
-| **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Slower state access than in memory, but it fits and checkpoints incrementally. |
-| **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | Adds up to 5 s to freshness. Batching in Flink, not ClickHouse's `async_insert`, keeps flush timing under the job's control. |
-| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run (why Kafka Connect: tech choices). |
-| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. |
-
 ### Availability (redirect 99.99%, query 99.9%)
 - **Kafka is assumed highly available** (multi-AZ; a write must reach 2 of 3 replicas), with no fallback. In a full outage redirects still work, and clicks unsent after the 5-min retry are dropped and unbilled. Undercounting favors advertisers, so this is accepted for a rare event.
 - **Postgres is assumed highly available** (managed Multi-AZ, ~99.95%). Only queries use it, and the 5-min ownership cache rides out a 1–2 min failover. The cost: an ownership change takes up to 5 min to apply.
@@ -162,3 +145,20 @@ The backstop for every row is the recount from S3: if the stream has any bug, co
 - **UTC storage:** buckets are stored in UTC; timezones are applied at query time (FR2 step 3).
 - **Invalid tokens:** expired and badly signed tokens go to a separate topic for fraud analysis.
 - **URL changes** apply to impressions served afterward; older tokens (≤ 24 h) keep the URL the user saw.
+
+### Performance
+- **Redirect (p99 < 50 ms):** the target URL is in the token, so the redirect needs no lookup, and the wait for Kafka's ack is capped at its p99.9 (~20 ms), so a slow broker can't stall users.
+- **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
+- **Query (p95 < 1 s):** pre-aggregated minute, hour and day tables, so a query reads at most tens of thousands of rows instead of raw clicks. A Redis cache (30 s) absorbs repeated dashboard refreshes.
+
+### Scalability (to 100k clicks/s)
+The Click and Query Services are stateless and scale out, Kafka takes only 30 MB/s at 10×, and minute rows (~2.5 GB/day) expire after 90 days. What needs work:
+
+| Issue | Resolution | Tradeoff / why |
+|---|---|---|
+| **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, so its clicks spread over all partitions. Flink counts in two stages: by (ad_id, hash(impression_id) mod 16), then summed by ad_id. | One extra Flink stage. Keying by ad_id and salting hot ads would need a hot-ads list, and nothing needs per-ad order, since windows use event time. |
+| **Backlog after a Flink outage:** Kafka keeps filling while Flink is down. | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min; 7-day retention means nothing is lost. | Idle capacity most of the time, which is cheaper than missing freshness for hours after every restart. |
+| **Dedup state:** ~80 GB at 10×, too big for memory. | RocksDB on local SSD, sharded by impression_id. | Slower state access than in memory, but it fits and checkpoints incrementally. |
+| **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | Adds up to 5 s to freshness. Batching in Flink, not ClickHouse's `async_insert`, keeps flush timing under the job's control. |
+| **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), and an hourly job compacts them into ~128 MB files. | One more system to run (why Kafka Connect: tech choices). |
+| **Reconciliation load:** ~150 GB nightly at 10× on the serving cluster. | Capped threads and memory; the nightly run is off-peak. | Shares hardware with dashboards instead of running a second cluster. |
