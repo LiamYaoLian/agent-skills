@@ -155,3 +155,87 @@ Stateless services scale out, Kafka takes only 30 MB/s at 10×, and minute rows 
 | **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would decide flush timing, and so freshness. |
 | **Raw log writes:** one S3 PUT per click would cost ~$1,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), compacted daily by reconciliation. | The Click Service writing to S3 directly: S3 latency and errors would land on the redirect path. |
 | **Reconciliation load:** per run at 10×, ~180 GB read (a day of clicks plus D−1's impression_ids) and ~150 GB of compacted files written, on the serving cluster. | One run a day, with capped threads and memory so dashboard queries keep their latency. | Reconcile hourly: a stream bug would show up within an hour instead of the next day, but to dedup across hours each run must reread the past 24 h of impression_ids, so a day's runs read ~24× as many IDs. |
+
+## Interview Q&A
+Deep-dive questions on this design, with key points in bold. Numbers are at the 10× growth target: **100k clicks/s, ~2B clicks/day**.
+
+### 1. How would you scale the system to handle 100k clicks/s without dropping any?
+
+- **Click Service and API gateway are stateless** → scale out behind a load balancer.
+- **Kafka:** 100k × 300 B = **30 MB/s**, small for Kafka. **64 partitions keyed by impression_id, not ad_id**: a hot ad spreads over all partitions, and one impression's clicks stay in one partition, **in offset order**, which dedup needs.
+- **Never drop after the ack:** `acks=all` + **idempotent producer** (retries don't duplicate). The redirect waits for the ack up to ~20 ms, then the producer **retries in the background for up to 5 min**. Once Kafka acks, nothing downstream can lose it: **7-day retention**, and every consumer resumes from its offset.
+- **Dedup state** (~100 GB) lives in **RocksDB on local SSD**, not the JVM heap or Redis.
+- **Batch every write:** ClickHouse gets **one INSERT every 5 s or 50k rows** (each INSERT creates a part to merge; it wants ~1/s). S3 gets Parquet files from Kafka Connect (one PUT per click would cost ~$1,000/day).
+- **Backstop:** every click is in the **raw log in S3**, and **daily reconciliation recounts it**.
+- **Say the gaps out loud:** Kafka down > 5 min → clicks dropped, logged with impression_id and paged. Click Service crash mid-retry → a few clicks lost. Zero-loss alternative: **spool to local disk first**, at the cost of an fsync on every redirect.
+
+### 2. How do you decide when consumer lag threatens the 7-day retention, and what do you do first?
+
+- **Measure lag as time** (age of the oldest unconsumed message), not message count. **Time left = retention − lag**: 5 days of lag on 7-day retention leaves 2 days.
+- **The consumer that matters most is the S3 sink**, because S3 is the source of truth. If Flink falls behind but the sink keeps up, reconciliation still produces correct final counts. If the sink falls past retention, clicks are gone for good.
+- **Alert in tiers:** Flink lag > 10 min pages right away (freshness is already broken). The retention alert (**time left < 2 days**) is the last line, for a lag nobody fixed.
+- **Actions, in order:**
+  1. **Fix the cause:** skew, backpressure from a slow sink (ClickHouse), stuck checkpoints.
+  2. **Scale consumers up to the partition count** (Flink parallelism, Connect tasks). Flink is **provisioned at 3× peak**, so it normally catches up on its own.
+  3. **Raise `retention.ms` temporarily** if broker disk allows: buys time.
+- **Partition count is fixed up front (64, sized for 10×).** Adding partitions later remaps impression_ids, so one impression's clicks can land in two partitions whose offsets can't be compared.
+
+### 3. How would you implement idempotent click tracking? (Users are logged in.)
+
+- **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
+- **Producer:** idempotent, so a retry doesn't write the click twice.
+- **Flink:** `keyBy(impression_id)`, **keep the first click**, state with a **24 h TTL = the token's lifetime** (expired tokens aren't counted). The first click is the **lowest offset**, and reconciliation uses the same rule.
+- **Lookup:** RocksDB with its **in-memory block cache**: hot keys from memory, the rest from local SSD. **Microseconds, no network hop.**
+- **Sink:** each window writes its **full total, upserted by (ad_id, minute)** → idempotent.
+- **Not chosen: Redis `SETNX` at the Click Service.** Marking an impression seen and producing to Kafka **can't be one atomic step**: a crash between them loses or doubles a click. It also puts Redis on the redirect path, and async replication drops recent keys on failover.
+
+### 4. How does Flink state-based dedup behave on recovery or restart, and what's the tradeoff?
+
+- **Flink restores the dedup state and the Kafka offsets from the same checkpoint**, so they are consistent. Clicks after the checkpoint are replayed and **deduplicated again with the same result**, because an impression's clicks arrive in offset order within one partition.
+- **The at-least-once gap is outside Flink:** window results already written to ClickHouse after the last checkpoint are **written again on replay**. That would double count with increments. We write the **full total, upserted by (ad_id, minute)**, so a rewrite overwrites the same row with the same value.
+- **Not chosen: a two-phase-commit sink.** Exactly-once end to end, but every result waits for the next checkpoint, adding a checkpoint interval to freshness.
+- **Real cost = recovery time.** State ≈ **2B IDs × ~50 B ≈ 100 GB**, split across e.g. 16 TaskManagers → ~6 GB each → **5–20 s to download** at 0.3–1.2 GB/s per machine. With rescheduling and catch-up, **~1–2 min** of stalled provisional counts.
+- **Speed it up:** **local recovery** (reuse the copy on local disk), more `state.backend.rocksdb.checkpoint.transfer.thread.num` (it's per subtask; the limit is the NIC), warm standby TaskManagers.
+- **Backstop:** daily reconciliation from S3.
+
+### 5. How do you keep advertiser queries fast, especially over long time ranges?
+
+- **Redis result cache (30 s)** absorbs dashboard refreshes. On a miss, query ClickHouse.
+- **Pre-aggregated tables:** `_1m` (kept 90 days), `_1h`, `_1d` (rebuilt by reconciliation). **Pick the coarsest table that fits**, plus `_1m` for the part of today not yet rolled up. A year by day is ~365 rows, 3 years by hour ~26k: **rows stay bounded however long the range**. No month table: a year by day is already tiny, and month boundaries depend on timezone.
+- **Sort key (ad_id, time)** → one range scan per query, columnar, touching only that ad's rows.
+- **Bound the work:** cursor pagination (10k buckets per page), 1-minute granularity only up to 90 days, query timeouts, per-advertiser rate limits.
+- **Timezones** are applied at query time: data stays in UTC, and a non-UTC day is summed from hours.
+- **Next step:** reconciled data never changes, so **cache it for hours** and recompute only the recent part.
+
+### 6. How do you handle hot partitions when a popular ad gets a flood of clicks?
+
+- **Make the write path skew-proof by design, not by detecting hot ads.**
+- **Click Service:** stateless behind a load balancer, so a hot ad doesn't matter.
+- **Kafka:** **keyed by impression_id**, so a hot ad spreads evenly over all partitions however hot it gets.
+- **Flink dedup:** keyed by impression_id, which is uniform.
+- **Flink counting, two stages:** first by **(ad_id, hash(impression_id) mod 16)**, then summed by ad_id. Even if all 100k clicks/s were one ad, each of the 16 subtasks sees ~6k/s, and the second stage gets **16 partial sums per ad per minute**.
+- **ClickHouse never sees the skew:** it gets **one row per (ad, minute)**, so a hot ad costs the same as a cold one. Batched every 5 s or 50k rows (~1 INSERT/s). If sharded, **shard by ad_id hash**: shards grow with the number of ads, not clicks.
+- **Not chosen: key by ad_id and salt only hot ads detected from traffic.** It needs a hot-ad list that is always current and shared with every writer and reader, and a sudden spike is missed until the list catches up. Salting every ad costs only a few extra partial sums for cold ads.
+
+### 7. How would you evolve the system so advertisers see clicks in near real time (< 5 s)?
+
+- **Today freshness is ~1.5 min**, set by three things: windows emit only after the minute ends, the **watermark adds 30 s**, and results are **cached 30 s**. Change those three and keep the rest.
+- **Flink: an early-firing trigger** emits each 1-minute window's **running total every second**, only for ads with new clicks. Still the full total, upserted by key, so writes stay idempotent and replays stay safe. Watermark and 5-min lateness now only decide when a window closes.
+- **Sink:** flush **every 1 s** instead of 5 s (~4 INSERTs/s, still big batches).
+- **Query: split it.** Closed minutes come from cache as today. **The last few minutes are read from ClickHouse with ≤ 1 s caching**, and the current minute is flagged `partial`.
+- **End to end:** Kafka ~10 ms + trigger ≤ 1 s + flush ≤ 1 s + query ~100 ms → **~2–3 s p99**.
+- **Costs:** several times more rows and merges in ClickHouse, more read load (recent data isn't cached), and a Flink recovery (~1–2 min) misses 5 s, so **the target is p99**.
+- **If ClickHouse can't keep up:** a **Redis layer for the last few minutes**, written by Flink every second and merged with ClickHouse history by the Query Service. Pinot or Druid could ingest from Kafka directly, but they'd need a deduplicated topic from Flink and add another system.
+
+### Mistakes to avoid
+
+| Don't say | Say instead |
+|---|---|
+| State = 100M clicks × 500 B | State holds **impression IDs, ~50 B each**: 2B × 50 B ≈ 100 GB |
+| Restore at 50 MB/s takes 1,000 s | Restore is **parallel**: each machine downloads only its share, with several threads |
+| Reading the state from disk into the JVM | **RocksDB opens the downloaded files directly**; nothing is loaded into the heap |
+| Flink dedup is slower than Redis because it's on disk | Local RocksDB with block cache is **faster than a Redis network hop**; the real cost is **recovery time** |
+| Check the JVM memory layer first, then RocksDB | RocksDB has **its own in-memory block cache** (native memory, not the heap) |
+| Stage 1 aggregates by (ad_id, impression_id) | Stage 1 is **(ad_id, hash(impression_id) mod 16)**; keying by impression_id is the dedup step |
+| Batch write to ClickHouse every 1 min | **Every 5 s or 50k rows**; waiting a minute would add a minute to freshness |
+| Replay can double count because state missed some IDs | State and offsets **roll back together**; the replay risk is in **sink writes**, solved by idempotent upserts |
