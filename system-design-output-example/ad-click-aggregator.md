@@ -166,7 +166,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Dedup state** (~100 GB) lives in **RocksDB on local SSD**, not the JVM heap or Redis.
 - **Batch every write:** ClickHouse gets **one INSERT every 5 s or 50k rows** (each INSERT creates a part to merge; it wants ~1/s). S3 gets Parquet files from Kafka Connect (one PUT per click would cost **~$10,000/day**: 2B PUTs × $0.005 per 1,000).
 - **Backstop:** every click is in the **raw log in S3**, and **daily reconciliation recounts it**.
-- **Edge cases:** the first produce may succeed late and the retry writes the click again → **same impression_id, so Flink dedups**. A Click Service crash before the ack → the user got no redirect and clicks again; nothing was accepted, so nothing is lost. **Use non-blocking I/O**: a 1-s Kafka stall at 100k/s means ~100k requests waiting, too many for a thread each.
+- **Edge cases:** the first produce may succeed late and the retry writes the click again → **same impression_id, so Flink dedups**. A Click Service crash before the ack → the user got no redirect and clicks again; nothing was accepted, so nothing is lost.
 - **The cost: redirects are only as available as Kafka.** A broker crash shows errors on its partitions for ~10 s; a Kafka outage shows them everywhere.
 - **Not chosen:** redirect anyway and retry in the background (a crash or long outage loses the click). **Upgrade if redirects must outlast Kafka:** on ack timeout, append the click to a local log on a persistent volume and fsync before redirecting, with a forwarder to Kafka; then errors need Kafka and the disk to fail together.
 
