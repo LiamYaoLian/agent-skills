@@ -14,7 +14,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Requirement | Target |
 |---|---|
 | **Consistency vs. availability** | **Redirect: AP.** It needs only the token. **Ingestion: AP.** Clicks are accepted while Kafka, Flink or ClickHouse is down and counted later. **Metrics: eventually consistent.** Recent buckets are *provisional* until reconciliation makes them *final*; the API's `final` flag says which, and billing reads only final buckets. |
-| **Performance** | Redirect p99 < 50 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. **Final counts:** by 02:00 UTC the next day. |
+| **Performance** | Redirect p99 < 100 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. **Final counts:** by 02:00 UTC the next day. |
 
 **Picked**
 | Requirement | Target |
@@ -143,7 +143,7 @@ The backstop for every row is the recount from S3: if the stream has any bug, co
 - **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Performance
-- **Redirect (p99 < 50 ms):** no lookup, and the Kafka wait is capped at 100 ms, after which a group-committed fsync takes over (FR1 steps 1–2). Under 0.1% of requests wait that long.
+- **Redirect (p99 < 100 ms):** no lookup, and the Kafka wait is capped at 100 ms, after which a group-committed fsync takes over (FR1 steps 1–2). Under 0.1% of requests wait that long.
 - **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
 - **Query (p95 < 1 s):** pre-aggregated tables, so a query reads at most tens of thousands of rows instead of raw clicks; Redis absorbs repeated dashboard refreshes.
 
