@@ -13,15 +13,15 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Redirect: AP.** It needs only the token. **Ingestion: AP.** Clicks are accepted while Kafka, Flink or ClickHouse is down and counted later. **Metrics: eventually consistent.** Recent buckets are *provisional* until reconciliation makes them *final*; the API's `final` flag says which, and billing reads only final buckets. |
+| **Consistency vs. availability** | **Redirect: CP on Kafka.** It waits for Kafka's ack, so a Kafka outage shows an error page; it doesn't need Postgres, Flink or ClickHouse. **Ingestion: AP downstream of Kafka.** Clicks are accepted while Flink or ClickHouse is down and counted later. **Metrics: eventually consistent.** Recent buckets are *provisional* until reconciliation makes them *final*; the API's `final` flag says which, and billing reads only final buckets. |
 | **Performance** | Redirect p99 < 100 ms (server side). **Freshness:** a click shows in metrics within 2 min (p99). Query p95 < 1 s. **Final counts:** by 02:00 UTC the next day. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Fault tolerance** | Every click that got a redirect is counted **exactly once**, despite crashes, retries and Kafka outages. |
+| **Fault tolerance** | Every click that got a redirect is counted **exactly once**, despite crashes and retries. |
 | **Correctness** | Final counts match a recount from the raw log exactly. Provisional counts are within 0.1%. |
-| **Availability** | Redirect 99.99%; metrics query 99.9% |
+| **Availability** | Redirect 99.95%, the same as Kafka's; metrics query 99.9% |
 
 **Not prioritized:**
 - **Durability:** Kafka keeps 3 replicas; the raw log in S3 is the source of truth.
@@ -50,7 +50,6 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 | Store / table | Fields |
 |---|---|
 | Postgres `ads` | ad_id (PK), advertiser_id (index), campaign_id, target_url, status |
-| Click Service local log | Kafka click fields, appended only when the Kafka ack takes over 100 ms. On a persistent volume; truncated once the clicks are in Kafka |
 | Kafka `clicks` | impression_id (partition key; why: Scalability), ad_id, received_at (server time, UTC), ip, user_agent |
 | S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset, as Parquet (a columnar file format). One folder per hour of `received_at` (`date=2026-12-04/hour=13/`) |
 | ClickHouse `ad_clicks_1m` | ad_id + minute_ts (sort key; UTC), clicks, version. Partitioned by day, so reconciliation can swap a whole day; TTL 90 days |
@@ -65,8 +64,6 @@ flowchart LR
   U[User] --> CS[Click Service]
   CS -->|302| ADV[Advertiser site]
   CS --> K[(Kafka clicks)]
-  CS -.->|ack > 100 ms| L[(Local log<br/>persistent volume)]
-  L -.->|forwarder| K
   K --> F[Flink<br/>dedup + 1-min windows]
   F --> CH[(ClickHouse<br/>1m / 1h / 1d)]
   K --> KC[Kafka Connect S3 sink<br/>batched Parquet files]
@@ -82,8 +79,8 @@ flowchart LR
 ## 7. How Each Functional Requirement Works
 **FR1 Click and redirect** (`GET /click-redirect?token=…`)
 1. The Click Service verifies the HMAC and the 24-h expiry. `target_url` is in the token, so there is no lookup.
-2. It produces the click to Kafka (`acks=all`, idempotent producer, so retries don't duplicate) and waits up to 100 ms for the ack. If the ack is late, it appends the click to its local log and fsyncs (group-committed every few ms, so only these slow requests pay for it). A background forwarder sends the log to Kafka and truncates it after the acks.
-3. It returns `302` to `target_url` only once the click is in Kafka or in the local log.
+2. It produces the click to Kafka (`acks=all`, idempotent producer, so retries don't duplicate) and waits up to 1 s for the ack (~20 ms at p99.9; the timeout only matters during a broker failover).
+3. On the ack it returns `302` to `target_url`. If the produce fails or times out, it returns 503 with a retry button; the retry reuses the token, so if the first produce succeeded late, Flink drops the copy.
 
 **FR2 Query metrics** (`GET /ads/{id}/metrics`)
 1. The Query Service checks that the caller owns the ad (ownership cached in memory for 5 min).
@@ -94,9 +91,9 @@ flowchart LR
 
 **Aggregation pipeline** (keeps FR2 fresh)
 1. Flink keys by impression_id and keeps the first click per impression for 24 h. One impression's clicks share a Kafka partition, so this is the lowest-offset click.
-2. It counts in 1-minute event-time windows (by when the click happened), in two stages so a hot ad isn't one hot key (see Scalability). A window first emits 30 s after its minute ends (the watermark, the slowest partition's), so a click shows within ~1.5 min; a partition with no clicks for 1 min is left out (Flink's idleness), so it can't stall every window. After that, the window stays open 5 more minutes, enough for clicks resent from a local log after a short Kafka blip: a late click still updates it, and it emits its new total; later ones are counted only by reconciliation.
+2. It counts in 1-minute event-time windows (by when the click happened), in two stages so a hot ad isn't one hot key (see Scalability). A window first emits 30 s after its minute ends (the watermark, the slowest partition's), so a click shows within ~1.5 min; a partition with no clicks for 1 min is left out (Flink's idleness), so it can't stall every window. After that, the window stays open 5 more minutes, enough for clicks on a partition that stalled during a broker failover: a late click still updates it, and it emits its new total; later ones are counted only by reconciliation.
 3. Each window emits its **full total** for (ad_id, minute), upserted into ClickHouse in batches: one INSERT every 5 s or 50k rows. The sink skips days already in `reconciled_days`, so a Kafka replay (after a bug fix or an old checkpoint) can't overwrite final counts.
-4. Reconciliation, SQL in ClickHouse over the S3 files (`s3()`), is a second implementation, so a stream bug shows up as a mismatch. At 00:30 UTC it recounts day D, once no Click Service's local log still holds clicks from D (after a Kafka outage it waits) and the S3 sink has caught up. It keeps the lowest-offset click per impression, skipping impressions seen in the last 24 h of D−1, writes the counts to a staging table, and alerts if the day's total differs from the stream's by more than 0.1%. It then swaps day D's `_1m` partition for the staging table, rebuilds D's `_1h` and `_1d` rows from `_1m` (not materialized views: a view adds every insert, so a window emitted as 100 then 101 would add 201 to the hour), and records D in `reconciled_days`. Last, since it has just read all of D's raw files, it writes them back as ~128 MB Parquet files in the same hour folders (named by part number, so a rerun overwrites them) and only then deletes the small ones.
+4. Reconciliation, SQL in ClickHouse over the S3 files (`s3()`), is a second implementation, so a stream bug shows up as a mismatch. At 00:30 UTC it recounts day D, once the S3 sink has caught up past D's end. It keeps the lowest-offset click per impression, skipping impressions seen in the last 24 h of D−1, writes the counts to a staging table, and alerts if the day's total differs from the stream's by more than 0.1%. It then swaps day D's `_1m` partition for the staging table, rebuilds D's `_1h` and `_1d` rows from `_1m` (not materialized views: a view adds every insert, so a window emitted as 100 then 101 would add 201 to the hour), and records D in `reconciled_days`. Last, since it has just read all of D's raw files, it writes them back as ~128 MB Parquet files in the same hour folders (named by part number, so a rerun overwrites them) and only then deletes the small ones.
 
 **Raw-log pipeline** (feeds reconciliation)
 1. Up to 64 sink tasks (one per Kafka partition) buffer clicks per hour folder.
@@ -118,10 +115,8 @@ flowchart LR
 ### Fault tolerance (exactly-once counting)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Duplicate click** (producer retry, local-log resend, double click): counted twice. | Idempotent producer, plus Flink dedup by impression_id for 24 h, the token's lifetime. | Dedup by IP and ad: many users share one IP behind NAT. Kafka transactions alone: they don't stop a user's double click. Redis `SETNX` at the Click Service: marking an impression seen and writing to Kafka can't be one step, so a crash between them loses or doubles a click; it also puts Redis on the redirect path. |
-| **Kafka ack late, or Kafka down:** the user is redirected before the click is in Kafka. | After 100 ms, append the click to the local log and fsync before redirecting; the forwarder sends it later. Page when a log holds clicks older than 5 min. | Redirect only after the ack: a broker crash or Kafka outage would fail redirects. Fsync every click first: an fsync on every redirect. |
-| **Click Service host dies** with clicks in its log. | The log is on a persistent volume, reattached to a new host to drain. | Instance-local disk: lost with the host. |
-| **The local log write fails too.** | Return 503; the user retries with the same token, so a late success dedups. | Redirect anyway: the click would be lost. |
+| **Duplicate click** (producer retry, user retry after an error page, double click): counted twice. | Idempotent producer, plus Flink dedup by impression_id for 24 h, the token's lifetime. | Dedup by IP and ad: many users share one IP behind NAT. Kafka transactions alone: they don't stop a user's double click. Redis `SETNX` at the Click Service: marking an impression seen and writing to Kafka can't be one step, so a crash between them loses or doubles a click; it also puts Redis on the redirect path. |
+| **Kafka ack slow, or Kafka down:** the click can't be made durable. | No redirect without the ack: after 1 s, return 503 with a retry button that reuses the token. Page on the 503 rate. | Redirect anyway and retry in the background: a crash or a long outage loses the click. Write a local log on ack timeout: redirects would survive a Kafka outage, but each Click Service would need a persistent volume, a forwarder, and draining before scale-in. |
 | **Flink crash:** events since the last checkpoint replay. | Offsets and state restore together; re-emitted windows overwrite the same row. | A two-phase-commit sink: it would hold results until each checkpoint (see Performance), and idempotent upserts already make replays safe. |
 | **ClickHouse write fails:** window result missing. | Retry with backoff; after 5 failures, restart from the checkpoint. Page when Flink lag > 10 min. | Skip the window and let reconciliation fix it: provisional counts would be wrong until the next day. |
 | **Kafka replay after a day is final:** stream rows overwrite final counts. | The sink skips reconciled days (aggregation step 3). | Block replays: replays are how stream bugs get fixed. |
@@ -138,12 +133,12 @@ The backstop for every row is the recount from S3: if the stream has any bug, co
 | **Which minute a click counts in.** | `received_at` from the NTP-synced Click Service. | The client's timestamp: a skewed or tampered clock moves clicks into other buckets. |
 | **Advertisers' timezones** set where hours and days start. | Buckets are stored in UTC; timezones are applied at query time (FR2 step 3). | Rollups per timezone: one copy for every timezone in use. |
 
-### Availability (redirect 99.99%, query 99.9%)
-- **A Kafka outage blocks neither redirects nor counting.** Clicks wait in the Click Services' local logs (~5 GB per host per hour at 10×, with ~20 hosts) and are forwarded when Kafka returns; that day's final counts wait for the logs to drain.
+### Availability (redirect 99.95%, query 99.9%)
+- **Redirects are as available as Kafka.** Kafka runs 3 replicas across AZs with `min.insync.replicas=2` and no unclean leader election. A broker crash shows errors on its partitions for ~10 s until new leaders are elected; a full outage shows errors everywhere. Accepted to keep the Click Service stateless; a local log on ack timeout is the upgrade if redirects must outlast Kafka.
 - **Queries degrade to stale, not errors.** If ClickHouse errors or times out (its p99.9), the Query Service returns the last Redis result (kept 1 h) with `stale: true`, or 503 if there is none.
 
 ### Performance
-- **Redirect (p99 < 100 ms):** no lookup, and the Kafka wait is capped at 100 ms, after which a group-committed fsync takes over (FR1 steps 1–2). Under 0.1% of requests wait that long.
+- **Redirect (p99 < 100 ms):** no lookup, and Kafka's ack takes ~20 ms at p99.9 (FR1 steps 1–2).
 - **Freshness (2 min):** Flink upserts each window as it closes instead of at its checkpoint commit, which would add a checkpoint interval.
 - **Query (p95 < 1 s):** pre-aggregated tables, so a query reads at most tens of thousands of rows instead of raw clicks; Redis absorbs repeated dashboard refreshes.
 
@@ -167,12 +162,13 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 
 - **Click Service and API gateway are stateless** → scale out behind a load balancer.
 - **Kafka:** 100k × 300 B = **30 MB/s**, small for Kafka. **64 partitions keyed by impression_id, not ad_id**: a hot ad spreads over all partitions, and one impression's clicks stay in one partition, **in offset order**, which dedup needs.
-- **Durable before the redirect:** `acks=all` + **idempotent producer**, and **wait up to 100 ms** for the ack. If it's late, **append the click to a local log and fsync before redirecting** (group commit every few ms, so only slow requests pay). A forwarder drains the log to Kafka and truncates it after acks. So **every redirected click is in Kafka or on disk**. An ack means durable only with **3 replicas across AZs, `min.insync.replicas=2` and no unclean leader election**. Once Kafka acks, nothing downstream can lose it: **7-day retention**, and every consumer resumes from its offset.
+- **No redirect without the Kafka ack:** `acks=all` + **idempotent producer**, wait **up to 1 s** (the ack is ~20 ms at p99.9). If it fails, **return 503 with a retry button that reuses the token**. So **every redirected click is in Kafka**, and the Click Service stays **stateless**. An ack means durable only with **3 replicas across AZs, `min.insync.replicas=2` and no unclean leader election**. Once Kafka acks, nothing downstream can lose it: **7-day retention**, and every consumer resumes from its offset.
 - **Dedup state** (~100 GB) lives in **RocksDB on local SSD**, not the JVM heap or Redis.
 - **Batch every write:** ClickHouse gets **one INSERT every 5 s or 50k rows** (each INSERT creates a part to merge; it wants ~1/s). S3 gets Parquet files from Kafka Connect (one PUT per click would cost **~$10,000/day**: 2B PUTs × $0.005 per 1,000).
 - **Backstop:** every click is in the **raw log in S3**, and **daily reconciliation recounts it**.
-- **Edge cases:** resends can duplicate → **Flink dedups by impression_id**. The log is on a **persistent volume**, so it survives the host. Kafka down for hours → **~5 GB per host per hour on disk** instead of dropped clicks. Kafka and disk both fail → **503**, and the user retries with the same token.
-- **Not chosen:** redirect only after the ack (a broker crash or Kafka outage fails redirects), or fsync every click (an fsync on every redirect).
+- **Edge cases:** the first produce may succeed late and the retry writes the click again → **same impression_id, so Flink dedups**. A Click Service crash before the ack → the user got no redirect and clicks again; nothing was accepted, so nothing is lost. **Use non-blocking I/O**: a 1-s Kafka stall at 100k/s means ~100k requests waiting, too many for a thread each.
+- **The cost: redirects are only as available as Kafka.** A broker crash shows errors on its partitions for ~10 s; a Kafka outage shows them everywhere.
+- **Not chosen:** redirect anyway and retry in the background (a crash or long outage loses the click). **Upgrade if redirects must outlast Kafka:** on ack timeout, append the click to a local log on a persistent volume and fsync before redirecting, with a forwarder to Kafka; then errors need Kafka and the disk to fail together.
 
 ### 2. How do you decide when consumer lag threatens the 7-day retention, and what do you do first?
 
