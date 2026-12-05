@@ -183,7 +183,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Flink restores the dedup state and the Kafka offsets from the same checkpoint**, so they are consistent. Clicks after the checkpoint are replayed and **deduplicated again with the same result**, because an impression's clicks arrive in offset order within one partition.
 - **The at-least-once gap is outside Flink:** window results already written to ClickHouse after the last checkpoint are **written again on replay**. That would double count with increments. We write the **full total, upserted by (ad_id, minute)**, so a rewrite overwrites the same row with the same value.
 - **Not chosen: a two-phase-commit sink.** Exactly-once end to end, but every result waits for the next checkpoint, adding a checkpoint interval to freshness.
-- **Real cost = recovery time.** State ≈ **2B IDs × ~50 B ≈ 100 GB**, split across e.g. 16 TaskManagers → ~6 GB each → **5–20 s to download** at 0.3–1.2 GB/s per machine. With rescheduling and catch-up, **~1–2 min** of stalled provisional counts.
+- **Real cost = recovery time.** State ≈ **2B IDs × ~50 B ≈ 100 GB**, split across **16 TaskManagers** (64 subtasks, one per Kafka partition, at 4 slots each; ~300k events/s at 3× peak fits 64 cores) → ~6 GB each → **5–20 s to download** at 0.3–1.2 GB/s per machine. With rescheduling and catch-up, **~1–2 min** of stalled provisional counts.
 - **Speed it up:** **local recovery** (reuse the copy on local disk), more `state.backend.rocksdb.checkpoint.transfer.thread.num` (it's per subtask; the limit is the NIC), warm standby TaskManagers.
 - **Backstop:** daily reconciliation from S3.
 
