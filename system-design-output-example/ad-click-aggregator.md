@@ -41,7 +41,7 @@ An Ad Click Aggregator collects and aggregates ad clicks so advertisers can trac
 
 ## 4. API
 - **FR1** `GET /click-redirect?token=<HMAC-signed {impression_id, ad_id, target_url, issued_at}> -> 302 Location: target_url`
-  - Expired token: redirected, not counted. Bad signature: 400, since its URL can't be trusted.
+  - Expired token: redirected, not counted. Bad signature: 400, since its URL can't be trusted. No Kafka ack within 1 s: 503, and the retry reuses the token.
 - **FR2** `GET /ads/{ad_id}/metrics?from&to&granularity=1m|1h|1d&timezone=America/New_York&cursor -> {buckets:[{bucket_start, clicks, final // reconciled}], next_cursor // next bucket_start, stale // served from cache because ClickHouse timed out}`
   - Up to 10k buckets per page. Cursor, not page number: each page seeks in the sort key instead of skipping earlier rows.
   - Own ads only; `timezone` defaults to the account's; 400 if the range is too long for the granularity.
@@ -150,7 +150,7 @@ Stateless services scale out, Kafka takes only 30 MB/s at 10×, and minute rows 
 | **Hot ad:** one ad at 50k clicks/s would overload one Kafka partition and one Flink subtask. | Kafka is keyed by impression_id, spreading its clicks over all partitions. Flink counts by (ad_id, hash(impression_id) mod 16), then sums by ad_id, keeping only each bucket's latest count, since a bucket re-emits its full count on a late click. | Key by ad_id and salt only hot ads: it needs a current hot-ads list, and event-time windows need no per-ad order. |
 | **Kafka partition count:** adding partitions later remaps impression_ids, so one impression's clicks can land in two partitions, whose offsets can't be compared. Flink and reconciliation may then count it in different minutes, so final counts move away from provisional ones without a bug. | 64 partitions from the start, sized for 10× (~0.5 MB/s each). | Start small and add partitions as traffic grows: hits the remap above. |
 | **Backlog after a Flink outage.** | Flink is provisioned at 3× peak, so a 10-min outage clears in ~5 min. | Autoscale Flink on lag: rescaling restarts the job and takes minutes, adding delay just when the backlog builds. |
-| **Dedup state:** ~80 GB at 10×. | RocksDB on local SSD, sharded by impression_id. | The JVM heap: ~80 GB of heap means long GC pauses and slow checkpoints. |
+| **Dedup state:** ~100 GB at 10× (2B impression_ids × ~50 B). | RocksDB on local SSD, sharded by impression_id. | The JVM heap: ~100 GB of heap means long GC pauses and slow checkpoints. |
 | **ClickHouse inserts:** each INSERT creates a part to merge, ClickHouse wants ~1/s, and Flink emits ~30k rows/s at 10×. | 4 sink subtasks each send one INSERT every 5 s: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would decide flush timing, and so freshness. |
 | **Raw log writes:** one S3 PUT per click would cost ~$10,000/day and leave millions of tiny files. | Kafka Connect batches clicks into Parquet files (≤ ~900/hour at 10×, sink memory ≤ ~15 GB), compacted daily by reconciliation. | The Click Service writing to S3 directly: S3 latency and errors would land on the redirect path. |
 | **Reconciliation load:** per run at 10×, ~180 GB read (a day of clicks plus D−1's impression_ids) and ~150 GB of compacted files written, on the serving cluster. | One run a day, with capped threads and memory so dashboard queries keep their latency. | Reconcile hourly: a stream bug would show up within an hour instead of the next day, but to dedup across hours each run must reread the past 24 h of impression_ids, so a day's runs read ~24× as many IDs. |
@@ -160,7 +160,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 
 ### 1. How would you scale the system to handle 100k clicks/s without dropping any?
 
-- **Click Service and API gateway are stateless** → scale out behind a load balancer.
+- **Click Service and Query Service are stateless** → scale out behind a load balancer.
 - **Kafka:** 100k × 300 B = **30 MB/s**, small for Kafka. **64 partitions keyed by impression_id, not ad_id**: a hot ad spreads over all partitions, and one impression's clicks stay in one partition, **in offset order**, which dedup needs.
 - **No redirect without the Kafka ack:** `acks=all` + **idempotent producer**, wait **up to 1 s** (the ack is ~20 ms at p99.9). If it fails, **return 503 with a retry button that reuses the token**. So **every redirected click is in Kafka**, and the Click Service stays **stateless**. An ack means durable only with **3 replicas across AZs, `min.insync.replicas=2` and no unclean leader election**. Once Kafka acks, nothing downstream can lose it: **7-day retention**, and every consumer resumes from its offset.
 - **Dedup state** (~100 GB) lives in **RocksDB on local SSD**, not the JVM heap or Redis.
@@ -174,7 +174,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 
 - **Measure lag as time** (age of the oldest unconsumed message), not message count. **Time left = retention − lag**: 5 days of lag on 7-day retention leaves 2 days. **Also watch size limits**: `retention.bytes` or a filling broker disk can delete data before 7 days.
 - **The consumer that matters most is the S3 sink**, because S3 is the source of truth. If Flink falls behind but the sink keeps up, reconciliation still produces correct final counts. If the sink falls past retention, clicks are gone for good.
-- **Alert in tiers:** Flink lag > 10 min pages right away (freshness is already broken). The retention alert (**time left < 2 days**) is the last line, for a lag nobody fixed.
+- **Alert in tiers:** Flink lag > 10 min pages right away (freshness is already broken), and **S3 sink lag > 15 min** alerts (reconciliation waits on it). The retention alert (**time left < 2 days**) is the last line, for a lag nobody fixed.
 - **Actions, in order:**
   1. **Fix the cause:** skew, backpressure from a slow sink (ClickHouse), stuck checkpoints.
   2. **Scale consumers up to the partition count** (Flink parallelism, Connect tasks). Flink is **provisioned at 3× peak**, so it normally catches up on its own.
@@ -183,7 +183,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 
 ### 3. How would you implement idempotent click tracking? (Users are logged in.)
 
-- **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. **Since users are logged in, the token also carries user_id**, and the Click Service counts a click only if it matches the session's user, so a shared link or a replayed token isn't counted. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
+- **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. **Since users are logged in, add user_id to the token** and count a click only if it matches the session's user, so a shared link or a replayed token isn't counted. The session cookie is signed and **verified locally**, so the redirect gains no dependency, and a mismatch is still redirected, just not counted. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
 - **Producer:** idempotent, so a retry doesn't write the click twice.
 - **Flink:** `keyBy(impression_id)`, **keep the first click**, state with a **24 h TTL = the token's lifetime** (expired tokens aren't counted). The first click is the **lowest offset**, and reconciliation uses the same rule.
 - **Lookup:** RocksDB with its **in-memory block cache**: hot keys from memory, the rest from local SSD. **Microseconds, no network hop.**
@@ -201,8 +201,8 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 
 ### 5. How do you keep advertiser queries fast, especially over long time ranges?
 
-- **Redis result cache (30 s)** absorbs dashboard refreshes. On a miss, query ClickHouse.
-- **Pre-aggregated tables:** `_1m` (kept 90 days), `_1h`, `_1d` (rebuilt by reconciliation). **Pick the coarsest table that fits**, plus `_1m` for the part of today not yet rolled up. A year by day is ~365 rows, 3 years by hour ~26k: **rows stay bounded however long the range**. No month table: a year by day is already tiny, and month boundaries depend on timezone.
+- **Redis result cache (30 s)** absorbs dashboard refreshes. On a miss, query ClickHouse; **read replicas** take the misses of ~10k QPS at 10×.
+- **Pre-aggregated tables:** `_1m` (kept 90 days), `_1h`, `_1d` (rebuilt by reconciliation). **Pick the coarsest table that fits**, plus `_1m` for days not yet reconciled (today, and yesterday until ~02:00). A year by day is ~365 rows, 3 years by hour ~26k: **rows stay bounded however long the range**. No month table: a year by day is already tiny, and month boundaries depend on timezone.
 - **Sort key (ad_id, time)** → one range scan per query, columnar, touching only that ad's rows.
 - **Bound the work:** cursor pagination (10k buckets per page), 1-minute granularity only up to 90 days, query timeouts, per-advertiser rate limits.
 - **Timezones** are applied at query time: data stays in UTC, and a non-UTC day is summed from hours. **Gap:** 30/45-minute offsets (India, Nepal) can't be built from hours, and `_1m` is kept only 90 days, so their older days need a **`_15m` rollup** in place of `_1h`.
@@ -224,6 +224,6 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Flink: an early-firing trigger** emits each 1-minute window's **running total every second**, only for ads with new clicks (Flink's built-in periodic trigger fires every open window, so this needs a **custom trigger** that fires only when the count changed). The second stage still keeps each bucket's latest partial sum. Still the full total, upserted by key, so writes stay idempotent and replays stay safe. Watermark and 5-min lateness now only decide when a window closes.
 - **Sink:** flush **every 1 s** instead of 5 s (~4 INSERTs/s, still big batches).
 - **Query: split it.** Closed minutes come from cache as today. **The last few minutes are read from ClickHouse with ≤ 1 s caching**, and the current minute is flagged `partial`.
-- **End to end:** Kafka ~10 ms + trigger ≤ 1 s + flush ≤ 1 s + query ~100 ms → **~2–3 s p99**.
+- **End to end:** Kafka ~10 ms + two counting stages, each firing every ≤ 1 s + flush ≤ 1 s + query ~100 ms → **~3 s p99**, under 5 s.
 - **Costs:** several times more rows and merges in ClickHouse, more read load (recent data isn't cached), and a Flink recovery (~1–2 min) misses 5 s, so **the target is p99**.
 - **If ClickHouse can't keep up:** a **Redis layer for the last few minutes**, written by Flink every second and merged with ClickHouse history by the Query Service. Pinot or Druid could ingest from Kafka directly, but they'd need a deduplicated topic from Flink and add another system.
