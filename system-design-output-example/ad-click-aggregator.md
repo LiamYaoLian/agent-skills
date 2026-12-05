@@ -158,19 +158,7 @@ Stateless services scale out, Kafka takes only 30 MB/s at 10×, and minute rows 
 ## Interview Q&A
 Deep-dive questions on this design, with key points in bold. Numbers are at the 10× growth target: **100k clicks/s, ~2B clicks/day**.
 
-### 1. How would you scale the system to handle 100k clicks/s without dropping any?
-
-- **Click Service and Query Service are stateless** → scale out behind a load balancer.
-- **Kafka:** 100k × 300 B = **30 MB/s**, small for Kafka. **64 partitions keyed by impression_id, not ad_id**: a hot ad spreads over all partitions, and one impression's clicks stay in one partition, **in offset order**, which dedup needs.
-- **No redirect without the Kafka ack:** `acks=all` + **idempotent producer**, wait **up to 1 s** (the ack is ~20 ms at p99.9). If it fails, **return 503 with a retry button that reuses the token**. So **every redirected click is in Kafka**, and the Click Service stays **stateless**. An ack means durable only with **3 replicas across AZs, `min.insync.replicas=2` and no unclean leader election**. Once Kafka acks, nothing downstream can lose it: **7-day retention**, and every consumer resumes from its offset.
-- **Dedup state** (~100 GB) lives in **RocksDB on local SSD**, not the JVM heap or Redis.
-- **Batch every write:** ClickHouse gets **one INSERT every 5 s or 50k rows** (each INSERT creates a part to merge; it wants ~1/s). S3 gets Parquet files from Kafka Connect (one PUT per click would cost **~$10,000/day**: 2B PUTs × $0.005 per 1,000).
-- **Backstop:** every click is in the **raw log in S3**, and **daily reconciliation recounts it**.
-- **Edge cases:** the first produce may succeed late and the retry writes the click again → **same impression_id, so Flink dedups**. A Click Service crash before the ack → the user got no redirect and clicks again; nothing was accepted, so nothing is lost.
-- **The cost: redirects are only as available as Kafka.** A broker crash shows errors on its partitions for ~10 s; a Kafka outage shows them everywhere.
-- **Not chosen:** redirect anyway and retry in the background (a crash or long outage loses the click). **Upgrade if redirects must outlast Kafka:** on ack timeout, append the click to a local log on a persistent volume and fsync before redirecting, with a forwarder to Kafka; then errors need Kafka and the disk to fail together.
-
-### 2. How do you decide when consumer lag threatens the 7-day retention, and what do you do first?
+### 1. How do you decide when consumer lag threatens the 7-day retention, and what do you do first?
 
 - **Measure lag as time** (age of the oldest unconsumed message), not message count. **Time left = retention − lag**: 5 days of lag on 7-day retention leaves 2 days. **Also watch size limits**: `retention.bytes` or a filling broker disk can delete data before 7 days.
 - **The consumer that matters most is the S3 sink**, because S3 is the source of truth. If Flink falls behind but the sink keeps up, reconciliation still produces correct final counts. If the sink falls past retention, clicks are gone for good.
@@ -181,7 +169,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
   3. **Raise `retention.ms` temporarily** if broker disk allows: buys time.
 - **Partition count is fixed up front (64, sized for 10×).** Adding partitions later remaps impression_ids, so one impression's clicks can land in two partitions whose offsets can't be compared.
 
-### 3. How would you implement idempotent click tracking? (Users are logged in.)
+### 2. How would you implement idempotent click tracking? (Users are logged in.)
 
 - **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. **Since users are logged in, add user_id to the token** and count a click only if it matches the session's user, so a shared link or a replayed token isn't counted. The session cookie is signed and **verified locally**, so the redirect gains no dependency, and a mismatch is still redirected, just not counted. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
 - **Producer:** idempotent, so a retry doesn't write the click twice.
@@ -190,7 +178,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Sink:** each window writes its **full total, upserted by (ad_id, minute)** → idempotent.
 - **Not chosen: Redis `SETNX` at the Click Service.** Marking an impression seen and producing to Kafka **can't be one atomic step**: a crash between them loses or doubles a click. It also puts Redis on the redirect path, and async replication drops recent keys on failover.
 
-### 4. How does Flink state-based dedup behave on recovery or restart, and what's the tradeoff?
+### 3. How does Flink state-based dedup behave on recovery or restart, and what's the tradeoff?
 
 - **Flink restores the dedup state and the Kafka offsets from the same checkpoint**, so they are consistent. Clicks after the checkpoint are replayed and **deduplicated again with the same result**, because an impression's clicks arrive in offset order within one partition.
 - **The at-least-once gap is outside Flink:** window results already written to ClickHouse after the last checkpoint are **written again on replay**. That would double count with increments. We write the **full total, upserted by (ad_id, minute)**, so a rewrite overwrites the same row with the same value.
@@ -199,7 +187,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Speed it up:** **local recovery** (reuse the copy on local disk), more `state.backend.rocksdb.checkpoint.transfer.thread.num` (it's per subtask; the limit is the NIC), warm standby TaskManagers.
 - **Backstop:** daily reconciliation from S3.
 
-### 5. How do you keep advertiser queries fast, especially over long time ranges?
+### 4. How do you keep advertiser queries fast, especially over long time ranges?
 
 - **Redis result cache (30 s)** absorbs dashboard refreshes. On a miss, query ClickHouse; **read replicas** take the misses of ~10k QPS at 10×.
 - **Pre-aggregated tables:** `_1m` (kept 90 days), `_1h`, `_1d` (rebuilt by reconciliation). **Pick the coarsest table that fits**, plus `_1m` for days not yet reconciled (today, and yesterday until ~02:00). A year by day is ~365 rows, 3 years by hour ~26k: **rows stay bounded however long the range**. No month table: a year by day is already tiny, and month boundaries depend on timezone.
@@ -208,7 +196,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Timezones** are applied at query time: data stays in UTC, and a non-UTC day is summed from hours. **Gap:** 30/45-minute offsets (India, Nepal) can't be built from hours, and `_1m` is kept only 90 days, so their older days need a **`_15m` rollup** in place of `_1h`.
 - **Next step:** reconciled data never changes, so **cache it for hours** and recompute only the recent part.
 
-### 6. How do you handle hot partitions when a popular ad gets a flood of clicks?
+### 5. How do you handle hot partitions when a popular ad gets a flood of clicks?
 
 - **Make the write path skew-proof by design, not by detecting hot ads.**
 - **Click Service:** stateless behind a load balancer, so a hot ad doesn't matter.
@@ -218,7 +206,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **ClickHouse never sees the skew:** it gets **one row per (ad, minute)**, so a hot ad costs the same as a cold one. Batched every 5 s or 50k rows (~1 INSERT/s). If sharded, **shard by ad_id hash**: shards grow with the number of ads, not clicks.
 - **Not chosen: key by ad_id and salt only hot ads detected from traffic.** It needs a hot-ad list that is always current and shared with every writer and reader, and a sudden spike is missed until the list catches up. Salting every ad costs only a few extra partial sums for cold ads.
 
-### 7. How would you evolve the system so advertisers see clicks in near real time (< 5 s)?
+### 6. How would you evolve the system so advertisers see clicks in near real time (< 5 s)?
 
 - **Today freshness is ~1.5–2 min**, set by three things: windows emit only after the minute ends, the **watermark adds 30 s**, and results are **cached 30 s**. Change those three and keep the rest.
 - **Flink: an early-firing trigger** emits each 1-minute window's **running total every second**, only for ads with new clicks (Flink's built-in periodic trigger fires every open window, so this needs a **custom trigger** that fires only when the count changed). The second stage still keeps each bucket's latest partial sum. Still the full total, upserted by key, so writes stay idempotent and replays stay safe. Watermark and 5-min lateness now only decide when a window closes.
