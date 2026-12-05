@@ -115,7 +115,7 @@ flowchart LR
 ### Fault tolerance (exactly-once counting)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Duplicate click** (producer retry, double click): counted twice. | Idempotent producer, plus Flink dedup by impression_id for 24 h, the token's lifetime. | Dedup by IP and ad: many users share one IP behind NAT. Kafka transactions alone: they don't stop a user's double click. |
+| **Duplicate click** (producer retry, double click): counted twice. | Idempotent producer, plus Flink dedup by impression_id for 24 h, the token's lifetime. | Dedup by IP and ad: many users share one IP behind NAT. Kafka transactions alone: they don't stop a user's double click. Redis `SETNX` at the Click Service: marking an impression seen and writing to Kafka can't be one step, so a crash between them loses or doubles a click; it also puts Redis on the redirect path. |
 | **Click Service crashes while a produce is still retrying:** a few clicks lost. | Accepted: it needs a crash inside a rare sub-second window. | Spool each click to local disk first: an fsync on every redirect. |
 | **Kafka unreachable past the 5-min retry:** click dropped, unbilled. | Log it with its impression_id for backfill. Page when `click_events_dropped_total` > 0 for 1 min. | Retry forever: unbounded memory on every Click Service host during an outage. |
 | **Flink crash:** events since the last checkpoint replay. | Offsets and state restore together; re-emitted windows overwrite the same row. | A two-phase-commit sink: it would hold results until each checkpoint (see Performance), and idempotent upserts already make replays safe. |
