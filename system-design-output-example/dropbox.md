@@ -14,14 +14,14 @@ A file hosting service: users store files in the cloud and have them synced acro
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Commit (FR1, FR3 uploads): CP, strong per user.** A commit is one transaction on the user's database shard that checks the version it was based on; if that shard's primary is unreachable, the commit fails and the client retries later from its local copy. **Download (FR2): strong.** Chunks are immutable and named by hash, and metadata is read from the shard primary. **Sync (FR3): eventual across devices**, but every device applies changes in commit order. |
+| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): CP, strong** — served from that shard's primary (chunks are immutable and named by hash). **Sync to other devices (FR3): eventual** — devices catch up via the journal in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
 | **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed chunks. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
 | **Durability** | A committed file version is never lost: S3's 11 nines for chunks, metadata RPO 0 (no committed write lost), and no chunk deleted while any version references it. |
-| **Correctness** | Sync never silently loses an edit (concurrent edits become a conflicted copy), no device ever sees a half-written file, and every device converges to the server's state. |
+| **Correctness** | A commit is one atomic shard transaction that rejects a stale `base_version` (concurrent edits become a conflicted copy); no device ever sees a half-written file; every device converges to the server's state. |
 | **Low cost** | Storage dominates (~2 EB): blended storage cost under half of S3 Standard. |
 
 **Not prioritized:**
