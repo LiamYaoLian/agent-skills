@@ -1,21 +1,19 @@
 # Dropbox Design Doc
 
-A file hosting service: users store files in the cloud, share them, and have them synced across their devices.
+A file hosting service: users store files in the cloud and have them synced across their devices.
 
 ## 1. Functional Requirements
 - **FR1** A user uploads a file from any device (desktop, mobile, web), up to 50 GB.
 - **FR2** A user downloads a file from any device.
-- **FR3** A user shares a file with other users (view access) and lists the files shared with them.
-- **FR4** A user's desktop devices sync automatically: a change on one device appears on the others.
-- **Assumption:** shared files are listed and downloaded on demand by recipients, not synced to their devices.
-- **Out of scope:** shared folders and edit access, public links, teams, real-time co-editing, search, previews, version-history UI, quotas and billing, LAN sync, background sync on mobile.
+- **FR3** A user's desktop devices sync automatically: a change on one device appears on the others.
+- **Out of scope:** sharing files and folders, public links, teams, real-time co-editing, search, previews, version-history UI, quotas and billing, LAN sync, background sync on mobile.
 
 ## 2. Non-Functional Requirements
 
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Commit (FR1, FR4 uploads): CP, strong per user.** A commit is one transaction on the user's database shard that checks the version it was based on; if that shard's primary is unreachable, the commit fails and the client retries later from its local copy. **Download (FR2): strong.** Blocks are immutable and named by hash, and metadata is read from the shard primary. **Sharing (FR3):** grants, revocations and access checks are strong on the owner's shard; the shared-with-me list is **eventual** (seconds). **Sync (FR4): eventual across devices**, but every device applies changes in commit order. |
+| **Consistency vs. availability** | **Commit (FR1, FR3 uploads): CP, strong per user.** A commit is one transaction on the user's database shard that checks the version it was based on; if that shard's primary is unreachable, the commit fails and the client retries later from its local copy. **Download (FR2): strong.** Blocks are immutable and named by hash, and metadata is read from the shard primary. **Sync (FR3): eventual across devices**, but every device applies changes in commit order. |
 | **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed blocks. |
 
 **Picked**
@@ -51,46 +49,40 @@ A file hosting service: users store files in the cloud, share them, and have the
 - **FR2** `GET /files/{file_id}/blocks?version&from_block=0 -> {size, blocks:[{block_hash, download_url // CDN signed URL, 5 min}], next_from_block}`
   - 1,000 blocks per page (a 50 GB file has 12.5k). A block offset is a stable cursor here, because a version's block list never changes.
 - **FR2** `GET /files/{file_id}/download?version -> file bytes`: for browsers, which can't assemble blocks.
-- **FR3** `POST /files/{file_id}/shares {grantee_email} -> {grantee_user_id}`; `DELETE /files/{file_id}/shares/{grantee_user_id}`
-- **FR3** `GET /shared-with-me?cursor -> {items:[{file_id, file_name, owner_name, shared_at}], next_cursor}`
-- **FR4** `GET /changes?cursor -> {entries:[{seq, file_id, path, op: put|delete|move, version, block_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
-- **FR4** `GET /files?cursor -> {entries, next_cursor, journal_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
-- **FR4** `GET /notifications -> text/event-stream` of `{changed: true}` events.
-- Cursors, not page numbers: new rows arrive during paging, and a cursor (`shared_at` + `file_id`, or a journal `seq`) seeks in the index. Signed bearer token on every call. `file_id` embeds the owner's user_id, so any request routes to the owner's shard; a caller who is neither owner nor grantee gets 404.
+- **FR3** `GET /changes?cursor -> {entries:[{seq, file_id, path, op: put|delete|move, version, block_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
+- **FR3** `GET /files?cursor -> {entries, next_cursor, journal_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
+- **FR3** `GET /notifications -> text/event-stream` of `{changed: true}` events.
+- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a journal `seq`) seeks in the index. Signed bearer token on every call; each request goes to the caller's shard, and another user's `file_id` gets 404.
 
 ## 5. Database Schema
 | Store / table | Fields |
 |---|---|
-| Postgres `user_directory` (unsharded, cached) | user_id (PK), email (unique index), shard_id |
+| Postgres `user_directory` (unsharded, cached) | user_id (PK), shard_id |
 | Postgres `users` | user_id (PK, shard key), next_seq (the user's journal counter), name |
 | Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user), latest_version, size, deleted_at, updated_at |
 | Postgres `file_versions` | user_id (shard key) + file_id + version (PK), block_hashes (ordered SHA-256 list), size, device_id, created_at. Non-latest versions deleted after 30 days |
 | Postgres `journal` | user_id (shard key) + seq (PK), file_id, version, op, path, device_id, created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
 | Postgres `user_blocks` | user_id (shard key) + block_hash (PK), refcount (versions referencing it), size, zero_since |
-| Postgres `shares` | owner_user_id (shard key) + file_id + grantee_user_id (PK), created_at |
-| Postgres `shared_with_me` | grantee_user_id (shard key) + shared_at + file_id (PK), owner_user_id, file_name. A copy on the grantee's shard |
-| Kafka `journal_events`, `share_events` | `journal` and `shares` row changes via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
+| Kafka `journal_events` | `journal` rows via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
 | S3 `blocks/{user_id}/{sha256}` | one 4 MB block (a file's last block is smaller); Intelligent-Tiering (S3 moves objects not read for 30/90 days to cheaper tiers); versioning on, old versions expire after 30 days |
 
 ## 6. High-Level Architecture
 ```mermaid
 flowchart LR
   D[Client<br/>file watcher, chunker,<br/>local block index] --> GW[API Gateway<br/>auth, rate limit]
-  GW --> MS[Metadata Service<br/>upload-check, commit,<br/>changes, shares]
+  GW --> MS[Metadata Service<br/>upload-check, commit,<br/>changes]
   MS --> UD[(user_directory<br/>user to shard)]
-  MS --> PG[(Sharded Postgres<br/>files, versions, journal,<br/>blocks, shares)]
+  MS --> PG[(Sharded Postgres<br/>files, versions,<br/>journal, blocks)]
   D -->|presigned PUT| S3[(S3 blocks)]
   D -->|signed GET| CDN[CDN<br/>caches blocks by hash]
   CDN --> S3
   GW --> DL[Download Service<br/>streams whole files<br/>to browsers]
   DL --> S3
-  PG -->|CDC| K[(Kafka<br/>journal_events, share_events)]
+  PG -->|CDC| K[(Kafka<br/>journal_events)]
   K --> NT[Notifier<br/>≤ 1 nudge per user per second]
   NT --> R[(Redis sharded pub/sub<br/>one channel per user)]
   R --> NS[Notification Service<br/>holds SSE connections]
   NS --> D
-  K --> SI[Share Indexer<br/>writes shared_with_me]
-  SI --> PG
   CL[Cleanup jobs, daily<br/>expire versions,<br/>delete unreferenced blocks] --> PG
   CL --> S3
 ```
@@ -103,17 +95,11 @@ flowchart LR
 4. `commit`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new block's `user_blocks` row lock, and HEAD in S3 any block with `refcount = 0` (gone → 400 `missing_blocks`); insert the `file_versions` row; set `latest_version`; add 1 to each block's `refcount`; take `seq` by incrementing `users.next_seq`; insert the `journal` row. The commit is acknowledged once the synchronous replica has it.
 
 **FR2 Download** (`GET /files/{id}/blocks`)
-1. The Metadata Service routes by the owner in `file_id`, checks the caller is the owner or has a `shares` row, and returns the block list with CDN signed URLs.
+1. The Metadata Service reads the version's block list from the caller's shard (404 if the file isn't theirs) and returns it with CDN signed URLs.
 2. The client skips blocks it already has (its local block index), fetches the rest 4 at a time through the CDN (a miss reads S3), verifies each SHA-256, writes them to a temp file, and renames it into place.
 3. Browsers call `/download`: the Download Service does steps 1–2 on the server and streams the bytes in order.
 
-**FR3 Share** (`POST /files/{id}/shares`, `GET /shared-with-me`)
-1. The Metadata Service resolves `grantee_email` to a user_id in `user_directory` and inserts a `shares` row on the owner's shard.
-2. CDC puts the row on `share_events`; the Share Indexer upserts `shared_with_me` on the grantee's shard within seconds. Revocations delete it the same way, and the indexer also updates `file_name` when the owner renames a shared file (from `journal_events`).
-3. `GET /shared-with-me` reads the grantee's shard, newest `shared_at` first.
-4. Access checks always read the owner's `shares` (FR2 step 1), so a revocation stops new URLs at once; URLs already issued expire within 5 min.
-
-**FR4 Sync**
+**FR3 Sync**
 
 Each desktop client keeps a local database: its journal cursor, the version of each file it last synced, and the hashes of blocks it holds.
 
@@ -184,5 +170,4 @@ Stateless services scale out; Kafka carries only ~70k events/s at 10×. S3 keys 
 | **One busy user** (a sync burst of 100k files). | All of a user's commits take the `users.next_seq` lock, ~5 ms each; batching 100 files per commit makes 100k files ~5 s of commits. | A sequence per file: `/changes` would need a merge across files. |
 | **Persistent connections:** ~100M now, ~1B at 10×. | ~100k SSE connections per Notification Service instance (~10k instances at 10×). Redis sharded pub/sub holds ~1B channel subscriptions (~100 GB). On a Redis shard failover, Notification Service tells its devices to call `/changes`. | Route each user to a fixed instance by hash: no Redis hop, but scaling out moves connections and needs a membership service. |
 | **Nudge bursts:** a 100k-file upload. | The Notifier coalesces to ≤ 1 nudge per user per second; devices page `/changes` 1,000 entries at a time. | One nudge per commit: 100k pushes to each device. |
-| **Hot file:** one file shared with 1M people. | The CDN serves its blocks after the first fetch; access checks read one `shares` row by primary key on the owner's shard. | Read S3 directly: one object tops out near 5,500 GET/s. |
 | **Egress:** ~1 PB/day now (500M downloads × 2 MB), 10 PB/day at 10×. | CDN at negotiated rates, plus delta transfers. | — |
