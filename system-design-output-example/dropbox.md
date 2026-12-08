@@ -48,9 +48,9 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **FR1** `PUT <upload_url>` (straight to S3): one content-defined chunk.
 - **FR1** `PUT /files/{path} {chunk_hashes, size, base_version // null for a new file, device_id} -> {file_id, version, seq}`
   - 409 `{latest_version}` if `base_version` isn't the latest; 400 `{missing_chunks}` if a chunk isn't in S3. A body may list up to 100 path updates in one call (one transaction), for sync bursts.
-- **FR2** `GET /files/{file_id}/versions/{version}/chunks?cursor=0 -> {size, chunks:[{chunk_hash, download_url // CDN signed URL, 5 min}], next_cursor}`
+- **FR2** `GET /files/{file_id}/versions/{version}/chunks?cursor=0 -> {size, chunks:[{chunk_hash, offset, download_url // CDN signed URL, 5 min}], next_cursor}`
   - 1,000 chunks per page (a 50 GB file has ~50k). A chunk offset is a stable cursor here, because a version's chunk list never changes.
-- **FR2** `GET /files/{file_id}/content?version -> file bytes`: for browsers, which can't assemble chunks.
+- **FR2** `GET /files/{file_id}/content?version` (optional `Range: bytes=start-end`) `-> 200 file bytes | 206 the range`: for browsers, which can't assemble chunks. Range lets a video player seek and an interrupted download resume.
 - **FR3** `GET /changes?cursor -> {entries:[{seq, file_id, path // in the user's Dropbox after the op; a move finds the old path by file_id, op: put|delete|move, version, chunk_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
 - **FR3** `GET /files?cursor -> {entries, next_cursor, changes_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
 - **FR3** `GET /events -> text/event-stream` of `{changed: true}` events.
@@ -61,9 +61,9 @@ A file hosting service: users store files in the cloud and have them synced acro
 |---|---|
 | Postgres `change_counters` | user_id (PK, shard key), next_seq (the user's change counter) |
 | Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user), latest_version, size, deleted_at, updated_at |
-| Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), size, device_id, created_at. Non-latest versions deleted after 30 days |
+| Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), chunk_offsets (start byte of each chunk; content-defined chunks vary in size, so a byte range needs them to find its chunks), size, device_id, created_at. Non-latest versions deleted after 30 days |
 | Postgres `changes` | user_id (shard key) + seq (PK), payload (JSON: file_id, op, version, path, device_id; `/changes` only scans by seq, so nothing else is indexed), created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
-| Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (versions referencing it), size, zero_since |
+| Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (versions referencing it), size (from the S3 event), uploaded_at (set by the S3 event when its PUT lands; null until then), zero_since (when the row was created or refcount last reached 0; refreshed while 0 whenever `upload-urls` asks for it). A row is created when its hash is first asked for |
 | Kafka `change_events` | `changes` rows via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
 | S3 `chunks/{user_id}/{sha256}` | one content-defined chunk (~1 MB average); Intelligent-Tiering (S3 moves objects not read for 30/90 days to cheaper tiers); versioning on, old versions expire after 30 days |
 
@@ -75,6 +75,7 @@ flowchart LR
   GW -.-> US[User Service<br/>identity, shard_id]
   MS --> PG[(Sharded Postgres<br/>files, versions,<br/>changes, chunks)]
   D -->|presigned PUT| S3[(S3 chunks)]
+  S3 -.->|PUT events via SQS<br/>set uploaded_at| MS
   D -->|signed GET| CDN[CDN<br/>caches chunks by hash]
   CDN --> S3
   GW --> DL[Download Service<br/>streams whole files<br/>to browsers]
@@ -84,21 +85,21 @@ flowchart LR
   NT --> R[(Redis sharded pub/sub<br/>one channel per user)]
   R --> NS[Notification Service<br/>holds SSE connections]
   NS --> D
-  CL[Cleanup jobs, daily<br/>expire versions,<br/>delete unreferenced chunks] --> PG
+  CL[Cleanup jobs, daily<br/>expire versions, decrement refcounts,<br/>delete unreferenced chunks] --> PG
   CL --> S3
 ```
 
 ## 7. How Each Functional Requirement Works
 **FR1 Upload** (`POST /chunks/upload-urls`, `PUT` chunks, `PUT /files/{path}`)
 1. The client splits the file with **content-defined chunking** (a rolling hash cuts where the fingerprint matches a mask): average ~1 MB, min 256 KB, max 8 MB. Each chunk is hashed with SHA-256. An insert or edit only changes nearby chunks; later bytes keep the same hashes, so devices already holding them skip the transfer.
-2. `POST /chunks/upload-urls`: the Metadata Service routes by `shard_id` from the User Service cache. A chunk is **missing** unless the user already references it (`refcount > 0`) or its S3 object was written in the last 24 h (an interrupted upload; checked with parallel S3 HEADs). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes.
+2. `POST /chunks/upload-urls`: the Metadata Service routes by `shard_id` from the User Service cache and inserts a `user_chunks` row (`refcount = 0`, `zero_since` = now) for each hash it hasn't seen; rows already there with `refcount = 0` get `zero_since` reset to now, so a client that keeps resuming keeps its chunks out of cleanup. A chunk is **missing** unless the user already references it (`refcount > 0`) or its `uploaded_at` is set (an interrupted upload). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes. An S3 event notification (via SQS) on each PUT sets that chunk's `uploaded_at`, so this call reads the database instead of HEADing S3: for a 50 GB file, ~50k HEADs saved on every resume.
 3. The client PUTs up to 4 chunks at a time straight to S3, retrying a failed chunk with backoff. After a crash or network loss it calls `POST /chunks/upload-urls` again and sends only what's still missing.
-4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock, and HEAD in S3 any chunk with `refcount = 0` (gone → 400 `missing_chunks`); insert the `file_versions` row; set `latest_version`; add 1 to each chunk's `refcount`; take `seq` by incrementing `change_counters.next_seq`; insert the `changes` row. The commit is acknowledged once the synchronous replica has it.
+4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock; a chunk with `refcount = 0` needs `uploaded_at` set, and only one still null (its S3 event not yet arrived, usually the last few) is HEADed in S3 (gone → 400 `missing_chunks`); insert the `file_versions` row, with `chunk_offsets` summed from the chunks' `user_chunks.size`; set `latest_version`; add 1 to each distinct chunk's `refcount`; take `seq` by incrementing `change_counters.next_seq`; insert the `changes` row. The commit is acknowledged once the synchronous replica has it.
 
 **FR2 Download** (`GET /files/{id}/versions/{version}/chunks`)
 1. The Metadata Service reads the version's chunk list from the caller's shard (404 if the file isn't theirs) and returns it with CDN signed URLs.
 2. The client skips chunks it already has (its local chunk index), fetches the rest 4 at a time through the CDN (a miss reads S3), verifies each SHA-256, writes them to a temp file, and renames it into place.
-3. Browsers call `GET /files/{id}/content`: the Download Service does steps 1–2 on the server and streams the bytes in order.
+3. Browsers call `GET /files/{id}/content`: the Download Service does steps 1–2 on the server and streams the bytes in order. With a `Range` header it binary-searches `chunk_offsets`, fetches only the chunks covering the range, trims the first and last, and returns 206, so seeking in a 50 GB video reads a few MB, not the file.
 
 **FR3 Sync**
 
@@ -139,14 +140,16 @@ sequenceDiagram
 ### Durability (no committed version lost)
 - **Chunks:** S3 stores each object across 3+ AZs (11 nines). A commit checks every new chunk exists before it lands (FR1 step 4).
 - **Metadata:** each shard has a synchronous replica in another AZ (RPO 0) and continuous WAL archiving (the database's change log) to S3 for point-in-time restore.
-- **Our own deletes are the main risk.** The daily cleanup deletes a chunk only if, holding its `user_chunks` row lock, `refcount = 0`, `zero_since` is over 7 days old, and a HEAD shows its S3 object unwritten for 7 days. A commit needs the same lock (FR1 step 4), so a chunk can't be deleted while a commit is adding a reference to it. S3 versioning keeps deleted objects another 30 days as an undo.
-- **How we find out:** an audit job samples 1M random versions daily and HEADs their chunks; it pages if any is missing.
+- **The invariant is reachability from committed versions, not existence in S3.** A chunk's `refcount` counts the committed `file_versions` rows that list it. It goes up in the commit transaction (FR1 step 4) and down in the transaction that deletes a version: the daily cleanup deletes versions superseded more than 30 days ago (and files deleted more than 30 days ago, with their versions), and in the same shard transaction subtracts 1 from each distinct chunk the version lists, setting `zero_since` when one reaches 0. A superseded version stays restorable for those 30 days, so its chunks keep their references until it expires. Both updates are local transactions on the user's shard, so each happens exactly once: no queue of decrement messages to deduplicate, which refcounts shared across users (and so across shards) would need.
+- **Our own deletes are the main risk.** The daily cleanup deletes a chunk only if, holding its `user_chunks` row lock, `refcount = 0`, `zero_since` is over 7 days old, and a HEAD shows its S3 object unwritten for 7 days; it drops the row with the object, so `uploaded_at` never vouches for a deleted chunk. A commit needs the same lock (FR1 step 4), so a chunk can't be deleted while a commit is adding a reference to it. S3 versioning keeps deleted objects another 30 days as an undo.
+- **How we find out:** an audit job samples 1M random versions daily and HEADs their chunks, and recomputes every refcount for 10k sampled users from their versions; a missing chunk or a mismatched count pages.
 
 ### Correctness (no lost edits, no partial files)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Two devices edit the same file** before syncing. | Optimistic concurrency on `base_version`: the second commit gets 409 and becomes a conflicted copy. | Last writer wins: silently loses an edit. File locks: offline devices can't take them. |
-| **Upload interrupted** (crash, network loss). | Nothing is visible until the commit; chunks already in S3 aren't resent (FR1 steps 2–3). | Server-side upload sessions: the chunks in S3 already are the state. |
+| **Upload interrupted** (crash, network loss). | Nothing is visible until the commit; chunks already in S3 (`uploaded_at` set) aren't resent (FR1 steps 2–3). | Server-side upload sessions: `user_chunks` already records which chunks landed, so a session adds a lifecycle to manage and nothing else. |
+| **A slow client** commits days later, after cleanup removed chunks it uploaded. | Each `upload-urls` call resets `zero_since` for the chunks it asks about, so a resuming client keeps them. Past that, the commit re-checks every `refcount = 0` chunk under the row lock cleanup also takes; a deleted one gets 400 `missing_chunks`, and the client re-uploads only those. The worst case is a re-upload, never a broken version. | An upload-session state machine (created, uploading, committing, committed, aborted, expired) with heartbeats: needed when bytes are staged and promoted at commit, but here each chunk is an ordinary S3 object and the commit checks it itself. |
 | **A device misses changes or gets them out of order.** | The `changes` table is the source of truth; a nudge only says "check", and clients apply entries in `seq` order from their cursor. | Putting the change in the nudge: the push channel is lossy, so edits would be dropped. |
 | **Gaps in `seq`:** a reader sees `seq` 105 before 104 commits. | `seq` comes from a row lock on `change_counters.next_seq` inside the commit, so a user's commits get `seq` in commit order. | A database sequence: values can commit out of order, so a device could skip 104 for good. |
 | **A device opens a half-downloaded file.** | Chunks go to a temp file, are verified by hash, then renamed into place in one step. | Write in place: a crash leaves a corrupt file. |
@@ -161,6 +164,7 @@ Storage is ~2 EB (500M users × 4 GB), ~$40M/month at S3 Standard prices.
 ### Performance
 - **Uploading through our servers** would bottleneck them at ~14 GB/s peak ingress (400 TB/day): clients PUT straight to S3 with presigned URLs.
 - **Re-sending the whole file on every edit** would make a small change to a 1 GB file take minutes: content-defined ~1 MB chunks, only changed ones sent (fixed-size blocks would also rewrite every later block after a mid-file insert).
+- **HEADing every chunk in S3** on resume and commit would cost ~50k HEADs for a 50 GB file (~10 s, since one user's keys share a prefix) and hold the file's row lock meanwhile: S3 events set `uploaded_at`, and only chunks whose event hasn't arrived are HEADed.
 - **Polling for changes** misses the 10 s sync target: a push nudge, then `GET /changes` (CDC to Kafka to the device adds ~1–2 s).
 
 ### Scalability (10× traffic, 5× data)
