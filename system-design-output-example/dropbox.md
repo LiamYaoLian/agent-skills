@@ -14,7 +14,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): CP, strong** — served from that shard's primary (chunks are immutable and named by hash). **Sync to other devices (FR3): eventual** — devices catch up via the journal in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
+| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): CP, strong** — served from that shard's primary (chunks are immutable and named by hash). **Sync to other devices (FR3): eventual** — devices catch up via `changes` in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
 | **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed chunks. |
 
 **Picked**
@@ -35,7 +35,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **Traffic:**
   - 500M users, 100M DAU; ~100M desktop devices connected at peak.
   - Commits (writes): 200M/day, ~2.3k/s average, ~7k/s peak.
-  - File downloads: 500M/day, ~6k/s average, ~18k/s peak. Other metadata reads (listings, journal): 2B/day, ~23k/s average, ~70k/s peak.
+  - File downloads: 500M/day, ~6k/s average, ~18k/s peak. Other metadata reads (listings, changes): 2B/day, ~23k/s average, ~70k/s peak.
 - **Data:**
   - ~2,000 files and ~4 GB per user (average file ~2 MB); files up to 50 GB.
   - Content-defined chunks average ~1 MB (min 256 KB, max 8 MB); a 50 GB file is ~50k chunks.
@@ -44,42 +44,42 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **Fixed limits:** runs on AWS with S3 for file content; clients for Windows, macOS, Linux, iOS, Android and web.
 
 ## 4. API
-- **FR1** `POST /blocks/upload-urls {chunk_hashes} -> {missing:[{chunk_hash, upload_url // presigned S3 PUT, 15 min, only accepts bytes with that SHA-256}]}`
+- **FR1** `POST /chunks/upload-urls {chunk_hashes} -> {missing:[{chunk_hash, upload_url // presigned S3 PUT, 15 min, only accepts bytes with that SHA-256}]}`
 - **FR1** `PUT <upload_url>` (straight to S3): one content-defined chunk.
 - **FR1** `PUT /files/{path} {chunk_hashes, size, base_version // null for a new file, device_id} -> {file_id, version, seq}`
   - 409 `{latest_version}` if `base_version` isn't the latest; 400 `{missing_chunks}` if a chunk isn't in S3. A body may list up to 100 path updates in one call (one transaction), for sync bursts.
 - **FR2** `GET /files/{file_id}/versions/{version}/chunks?cursor=0 -> {size, chunks:[{chunk_hash, download_url // CDN signed URL, 5 min}], next_cursor}`
   - 1,000 chunks per page (a 50 GB file has ~50k). A chunk offset is a stable cursor here, because a version's chunk list never changes.
 - **FR2** `GET /files/{file_id}/content?version -> file bytes`: for browsers, which can't assemble chunks.
-- **FR3** `GET /journal?cursor -> {entries:[{seq, file_id, path, op: put|delete|move, version, chunk_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
-- **FR3** `GET /files?cursor -> {entries, next_cursor, journal_cursor // where /journal continues after the listing}`: full listing for a new device or after a 410.
+- **FR3** `GET /changes?cursor -> {entries:[{seq, file_id, path // in the user's Dropbox after the op; a move finds the old path by file_id, op: put|delete|move, version, chunk_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
+- **FR3** `GET /files?cursor -> {entries, next_cursor, changes_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
 - **FR3** `GET /events -> text/event-stream` of `{changed: true}` events.
-- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a journal `seq`) seeks in the index. Signed bearer token on every call; the gateway resolves `shard_id` from the User Service (cached); another user's `file_id` gets 404.
+- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a change `seq`) seeks in the index. Signed bearer token on every call; the gateway resolves `shard_id` from the User Service (cached); another user's `file_id` gets 404.
 
 ## 5. Database Schema
 | Store / table | Fields |
 |---|---|
-| Postgres `journal_state` | user_id (PK, shard key), next_seq (the user's journal counter) |
+| Postgres `change_counters` | user_id (PK, shard key), next_seq (the user's change counter) |
 | Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user), latest_version, size, deleted_at, updated_at |
 | Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), size, device_id, created_at. Non-latest versions deleted after 30 days |
-| Postgres `journal` | user_id (shard key) + seq (PK), file_id, version, op, path, device_id, created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
+| Postgres `changes` | user_id (shard key) + seq (PK), file_id, version, op, path, device_id, created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
 | Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (versions referencing it), size, zero_since |
-| Kafka `journal_events` | `journal` rows via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
+| Kafka `change_events` | `changes` rows via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
 | S3 `chunks/{user_id}/{sha256}` | one content-defined chunk (~1 MB average); Intelligent-Tiering (S3 moves objects not read for 30/90 days to cheaper tiers); versioning on, old versions expire after 30 days |
 
 ## 6. High-Level Architecture
 ```mermaid
 flowchart LR
   D[Client<br/>file watcher, content-defined chunker,<br/>local chunk index] --> GW[API Gateway<br/>auth, rate limit,<br/>shard from User Service]
-  GW --> MS[Metadata Service<br/>upload-urls, put file,<br/>journal]
+  GW --> MS[Metadata Service<br/>upload-urls, put file,<br/>changes]
   GW -.-> US[User Service<br/>identity, shard_id]
-  MS --> PG[(Sharded Postgres<br/>files, versions,<br/>journal, chunks)]
+  MS --> PG[(Sharded Postgres<br/>files, versions,<br/>changes, chunks)]
   D -->|presigned PUT| S3[(S3 chunks)]
   D -->|signed GET| CDN[CDN<br/>caches chunks by hash]
   CDN --> S3
   GW --> DL[Download Service<br/>streams whole files<br/>to browsers]
   DL --> S3
-  PG -->|CDC| K[(Kafka<br/>journal_events)]
+  PG -->|CDC| K[(Kafka<br/>change_events)]
   K --> NT[Notifier<br/>≤ 1 nudge per user per second]
   NT --> R[(Redis sharded pub/sub<br/>one channel per user)]
   R --> NS[Notification Service<br/>holds SSE connections]
@@ -89,11 +89,11 @@ flowchart LR
 ```
 
 ## 7. How Each Functional Requirement Works
-**FR1 Upload** (`POST /blocks/upload-urls`, `PUT` chunks, `PUT /files/{path}`)
+**FR1 Upload** (`POST /chunks/upload-urls`, `PUT` chunks, `PUT /files/{path}`)
 1. The client splits the file with **content-defined chunking** (a rolling hash cuts where the fingerprint matches a mask): average ~1 MB, min 256 KB, max 8 MB. Each chunk is hashed with SHA-256. An insert or edit only changes nearby chunks; later bytes keep the same hashes, so devices already holding them skip the transfer.
-2. `POST /blocks/upload-urls`: the Metadata Service routes by `shard_id` from the User Service cache. A chunk is **missing** unless the user already references it (`refcount > 0`) or its S3 object was written in the last 24 h (an interrupted upload; checked with parallel S3 HEADs). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes.
-3. The client PUTs up to 4 chunks at a time straight to S3, retrying a failed chunk with backoff. After a crash or network loss it calls `POST /blocks/upload-urls` again and sends only what's still missing.
-4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock, and HEAD in S3 any chunk with `refcount = 0` (gone → 400 `missing_chunks`); insert the `file_versions` row; set `latest_version`; add 1 to each chunk's `refcount`; take `seq` by incrementing `journal_state.next_seq`; insert the `journal` row. The commit is acknowledged once the synchronous replica has it.
+2. `POST /chunks/upload-urls`: the Metadata Service routes by `shard_id` from the User Service cache. A chunk is **missing** unless the user already references it (`refcount > 0`) or its S3 object was written in the last 24 h (an interrupted upload; checked with parallel S3 HEADs). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes.
+3. The client PUTs up to 4 chunks at a time straight to S3, retrying a failed chunk with backoff. After a crash or network loss it calls `POST /chunks/upload-urls` again and sends only what's still missing.
+4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock, and HEAD in S3 any chunk with `refcount = 0` (gone → 400 `missing_chunks`); insert the `file_versions` row; set `latest_version`; add 1 to each chunk's `refcount`; take `seq` by incrementing `change_counters.next_seq`; insert the `changes` row. The commit is acknowledged once the synchronous replica has it.
 
 **FR2 Download** (`GET /files/{id}/versions/{version}/chunks`)
 1. The Metadata Service reads the version's chunk list from the caller's shard (404 if the file isn't theirs) and returns it with CDN signed URLs.
@@ -102,7 +102,7 @@ flowchart LR
 
 **FR3 Sync**
 
-Each desktop client keeps a local database: its journal cursor, the version of each file it last synced, and the hashes of chunks it holds.
+Each desktop client keeps a local database: its changes cursor, the version of each file it last synced, and the hashes of chunks it holds.
 
 ```mermaid
 sequenceDiagram
@@ -114,24 +114,24 @@ sequenceDiagram
   A->>A: watcher sees edit, waits 2 s for writes to settle
   A->>MS: FR1 upload, PUT /files/{path} (base_version = last synced)
   MS-->>A: version, seq
-  MS->>K: journal row via CDC
+  MS->>K: changes row via CDC
   K->>NS: publish "changed" on user's Redis channel
   NS->>B: SSE {changed: true}
-  B->>MS: GET /journal?cursor
+  B->>MS: GET /changes?cursor
   MS-->>B: entries after cursor, in seq order
   B->>B: download missing chunks (FR2), rename into place, advance cursor
 ```
 
 1. **Local changes:** the watcher waits until a file stops changing for 2 s, then uploads it (FR1) with `base_version` set to the last synced version. On 409, the client renames its copy to `name (conflicted copy, Device, date)`, uploads it as a new file, and downloads the server's version.
-2. **Remote changes:** the client keeps an SSE connection to any Notification Service instance, which subscribes to the Redis channel `user:{user_id}`. The Notifier reads `journal_events` and publishes at most one "changed" per user per second. On a nudge, the client calls `GET /journal` and applies entries in `seq` order, only recording the new version for its own `device_id`: put → download the version's missing chunks; delete → move the local file to the OS trash; move → rename. A file edited locally since its last sync is handled as a conflict (step 1). The cursor advances only after an entry is applied.
-3. **Reconnect:** a client always calls `GET /journal` when it connects, so a missed nudge costs nothing. A cursor older than 30 days gets 410: the client lists all files (`GET /files`) and reconciles by hash.
+2. **Remote changes:** the client keeps an SSE connection to any Notification Service instance, which subscribes to the Redis channel `user:{user_id}`. The Notifier reads `change_events` and publishes at most one "changed" per user per second. On a nudge, the client calls `GET /changes` and applies entries in `seq` order, only recording the new version for its own `device_id`: put → download the version's missing chunks; delete → move the local file to the OS trash; move → rename. A file edited locally since its last sync is handled as a conflict (step 1). The cursor advances only after an entry is applied.
+3. **Reconnect:** a client always calls `GET /changes` when it connects, so a missed nudge costs nothing. A cursor older than 30 days gets 410: the client lists all files (`GET /files`) and reconciles by hash.
 
 ## 8. Deep Dive
 
 ### Component tech choices
-- **Metadata: sharded Postgres (by user_id), not DynamoDB or Cassandra.** A commit updates the file, its version, chunk refcounts and the journal counter atomically. With all of a user's rows on one shard, that is one local transaction; DynamoDB transactions cap at 100 items (one 50 GB file touches ~50k chunks), and Cassandra has no multi-row transactions. `shard_id` comes from the User Service, not a local directory table.
+- **Metadata: sharded Postgres (by user_id), not DynamoDB or Cassandra.** A commit updates the file, its version, chunk refcounts and the change counter atomically. With all of a user's rows on one shard, that is one local transaction; DynamoDB transactions cap at 100 items (one 50 GB file touches ~50k chunks), and Cassandra has no multi-row transactions. `shard_id` comes from the User Service, not a local directory table.
 - **File content: S3 by content-defined chunk, not whole files, fixed-size blocks, or our own storage.** Chunks give resumable uploads and delta sync that survives inserts (fixed 1 MB blocks would rewrite every later block after a mid-file insert). Average ~1 MB keeps metadata lists manageable (~50k hashes for 50 GB) while still transferring little on a small edit. Our own storage system would cost less at exabytes, but it takes years to build; revisit at 5×.
-- **Chunk uploads: presigned S3 PUTs, not a proxy (block server).** A proxy would carry the ~14 GB/s peak upload twice, in from clients and out to S3 (~28 GB/s, ~280 GB/s at 10×), while presigned URLs keep our servers off the data path; the URLs come in one batched `POST /blocks/upload-urls`, so small chunks add no round trips, and S3 checks each chunk's SHA-256. A proxy pays off only once the server must see the bytes: cross-user dedup (proof the client has the content), packing small chunks into larger objects, or our own storage at 5×.
+- **Chunk uploads: presigned S3 PUTs, not a proxy (block server).** A proxy would carry the ~14 GB/s peak upload twice, in from clients and out to S3 (~28 GB/s, ~280 GB/s at 10×), while presigned URLs keep our servers off the data path; the URLs come in one batched `POST /chunks/upload-urls`, so small chunks add no round trips, and S3 checks each chunk's SHA-256. A proxy pays off only once the server must see the bytes: cross-user dedup (proof the client has the content), packing small chunks into larger objects, or our own storage at 5×.
 - **Chunk downloads: CDN, not S3 directly.** Chunks never change, so they cache forever, and CDN egress costs less than S3's at this volume.
 - **Change feed: CDC to Kafka, not publishing from the commit path.** A crash between commit and publish would lose the event; CDC reads committed rows from the database log.
 - **Device nudges: SSE plus Redis sharded pub/sub, not polling or WebSockets.** 100M devices polling every 30 s would be ~3M requests/s and still 30 s late. Traffic is one-way, so WebSockets add nothing.
@@ -147,8 +147,8 @@ sequenceDiagram
 |---|---|---|
 | **Two devices edit the same file** before syncing. | Optimistic concurrency on `base_version`: the second commit gets 409 and becomes a conflicted copy. | Last writer wins: silently loses an edit. File locks: offline devices can't take them. |
 | **Upload interrupted** (crash, network loss). | Nothing is visible until the commit; chunks already in S3 aren't resent (FR1 steps 2–3). | Server-side upload sessions: the chunks in S3 already are the state. |
-| **A device misses changes or gets them out of order.** | The journal is the source of truth; a nudge only says "check", and clients apply entries in `seq` order from their cursor. | Putting the change in the nudge: the push channel is lossy, so edits would be dropped. |
-| **Journal gaps:** a reader sees `seq` 105 before 104 commits. | `seq` comes from a row lock on `journal_state.next_seq` inside the commit, so a user's commits get `seq` in commit order. | A database sequence: values can commit out of order, so a device could skip 104 for good. |
+| **A device misses changes or gets them out of order.** | The `changes` table is the source of truth; a nudge only says "check", and clients apply entries in `seq` order from their cursor. | Putting the change in the nudge: the push channel is lossy, so edits would be dropped. |
+| **Gaps in `seq`:** a reader sees `seq` 105 before 104 commits. | `seq` comes from a row lock on `change_counters.next_seq` inside the commit, so a user's commits get `seq` in commit order. | A database sequence: values can commit out of order, so a device could skip 104 for good. |
 | **A device opens a half-downloaded file.** | Chunks go to a temp file, are verified by hash, then renamed into place in one step. | Write in place: a crash leaves a corrupt file. |
 
 ### Low cost (storage under half of S3 Standard)
@@ -161,7 +161,7 @@ Storage is ~2 EB (500M users × 4 GB), ~$40M/month at S3 Standard prices.
 ### Performance
 - **Uploading through our servers** would bottleneck them at ~14 GB/s peak ingress (400 TB/day): clients PUT straight to S3 with presigned URLs.
 - **Re-sending the whole file on every edit** would make a small change to a 1 GB file take minutes: content-defined ~1 MB chunks, only changed ones sent (fixed-size blocks would also rewrite every later block after a mid-file insert).
-- **Polling for changes** misses the 10 s sync target: a push nudge, then `GET /journal` (CDC to Kafka to the device adds ~1–2 s).
+- **Polling for changes** misses the 10 s sync target: a push nudge, then `GET /changes` (CDC to Kafka to the device adds ~1–2 s).
 
 ### Scalability (10× traffic, 5× data)
 Stateless services scale out; Kafka carries only ~70k events/s at 10×. S3 keys start with user_id and hash, so they spread over S3's partitions (~3,500 PUT and 5,500 GET/s each). What needs work:
@@ -169,7 +169,7 @@ Stateless services scale out; Kafka carries only ~70k events/s at 10×. S3 keys 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards at 2 TB each now, ~1,750 at 5×; users move between shards one at a time via the User Service's `shard_id`, not hash(user_id) mod N, which would move nearly everyone when N changes. | One distributed SQL database (Spanner-like): no resharding, but cross-region commit latency and a much higher cost per row. |
-| **One busy user** (a sync burst of 100k files). | All of a user's commits take the `journal_state.next_seq` lock, ~5 ms each; batching 100 files per commit makes 100k files ~5 s of commits. | A sequence per file: `/journal` would need a merge across files. |
-| **Persistent connections:** ~100M now, ~1B at 10×. | ~100k SSE connections per Notification Service instance (~10k instances at 10×). Redis sharded pub/sub holds ~1B channel subscriptions (~100 GB). On a Redis shard failover, Notification Service tells its devices to call `GET /journal`. | Route each user to a fixed instance by hash: no Redis hop, but scaling out moves connections and needs a membership service. |
-| **Nudge bursts:** a 100k-file upload. | The Notifier coalesces to ≤ 1 nudge per user per second; devices page `/journal` 1,000 entries at a time. | One nudge per commit: 100k pushes to each device. |
+| **One busy user** (a sync burst of 100k files). | All of a user's commits take the `change_counters.next_seq` lock, ~5 ms each; batching 100 files per commit makes 100k files ~5 s of commits. | A sequence per file: `/changes` would need a merge across files. |
+| **Persistent connections:** ~100M now, ~1B at 10×. | ~100k SSE connections per Notification Service instance (~10k instances at 10×). Redis sharded pub/sub holds ~1B channel subscriptions (~100 GB). On a Redis shard failover, Notification Service tells its devices to call `GET /changes`. | Route each user to a fixed instance by hash: no Redis hop, but scaling out moves connections and needs a membership service. |
+| **Nudge bursts:** a 100k-file upload. | The Notifier coalesces to ≤ 1 nudge per user per second; devices page `/changes` 1,000 entries at a time. | One nudge per commit: 100k pushes to each device. |
 | **Egress:** ~1 PB/day now (500M downloads × 2 MB), 10 PB/day at 10×. | CDN at negotiated rates, plus delta transfers. | — |
