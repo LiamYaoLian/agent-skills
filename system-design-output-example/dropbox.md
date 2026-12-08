@@ -62,7 +62,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 | Postgres `change_counters` | user_id (PK, shard key), next_seq (the user's change counter) |
 | Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user), latest_version, size, deleted_at, updated_at |
 | Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), size, device_id, created_at. Non-latest versions deleted after 30 days |
-| Postgres `changes` | user_id (shard key) + seq (PK), file_id, version, op, path, device_id, created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
+| Postgres `changes` | user_id (shard key) + seq (PK), payload (JSON: file_id, op, version, path, device_id; `/changes` only scans by seq, so nothing else is indexed), created_at. Partitioned by day, so old days are dropped whole; kept 30 days |
 | Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (versions referencing it), size, zero_since |
 | Kafka `change_events` | `changes` rows via change data capture (CDC: streaming committed rows from the database log); user_id (partition key) |
 | S3 `chunks/{user_id}/{sha256}` | one content-defined chunk (~1 MB average); Intelligent-Tiering (S3 moves objects not read for 30/90 days to cheaper tiers); versioning on, old versions expire after 30 days |
