@@ -7,12 +7,14 @@ description: Write a concise system design doc (requirements, constraints, API, 
 
 Write the doc with exactly these sections, in this order. Be concise: bullets and tables, not paragraphs. If a requirement is unclear, state your assumption in one line and move on. Name endpoints, parameters, fields, tables and topics so they read without explanation (`GET /click-redirect?token=…`, not `GET /c?t=…`; `timezone`, not `tz`). If a clear name isn't enough, gloss a term a reader may not know (e.g. watermark) in a few words in parentheses the first time it appears; don't explain it again later.
 
+**User / identity:** unless the system *is* IAM (auth, accounts, sessions, permissions), do not design user storage, signup, login, or identity. Assume a User Service owned by another team that you call for user ids and profile lookups; treat auth as a gateway concern (validated token / caller identity passed in). Put "own user/auth" under Out of scope.
+
 ## 1. Functional Requirements
 Numbered list (FR1, FR2, …) of what users can do. Core features only; put anything else under "Out of scope".
 
 ## 2. Non-Functional Requirements
 Always required (never "not prioritized"):
-- **Consistency vs. availability**: for each FR or kind of data, which wins during a network partition and why, and the consistency level (strong, read-your-writes, eventual). It often differs per operation, e.g. reads AP, unique-ID creation CP.
+- **Consistency vs. availability (CAP):** for each FR or kind of data, which wins during a network partition (CP vs AP) and why. This is *distributed* consistency: whether every replica returns the same latest value (or stale/diverged reads are allowed). Do **not** conflate it with ACID/transactional consistency (atomicity, isolation, single-store invariants)—those belong under correctness / fault tolerance if they matter. Also state the client-visible read model when useful (strong, read-your-writes, eventual); it often differs per operation, e.g. reads AP, unique-ID creation CP.
 - **Performance**: latency for online paths (e.g. p99 < 200 ms); throughput, freshness or completion time for batch/async paths (e.g. nightly job done in 2 h).
 
 Scalability is always covered too, but its growth target goes in section 3 and its analysis in the deep dive.
@@ -21,7 +23,7 @@ Then pick only the 1–3 others that matter most for this system, most important
 Candidates: availability, correctness, fault tolerance, durability, audit, security, fairness, low cost. The ones that overlap:
 - **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
 - **Fault tolerance**: results stay right when components fail (partial failures, no double-apply, no lost work). Pick it over availability when a wrong result is worse than downtime.
-- **Correctness**: results are right even with no failures (concurrency, business rules).
+- **Correctness**: results are right even with no failures (concurrency, business rules, ACID/transactional invariants). Not the same as CAP C.
 - **Durability**: acknowledged data is never lost.
 
 End with: **Not prioritized:** every candidate you didn't pick, each with a few words on why ("covered under X" is fine). Each candidate appears exactly once, chosen or not.
