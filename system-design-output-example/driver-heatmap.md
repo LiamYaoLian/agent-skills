@@ -180,8 +180,9 @@ flowchart LR
 In-memory live nodes and the transactional frame stream are decisions 2 and 4. The rest could be swapped without changing the design:
 
 <details>
-<summary>Routine choices: Kafka, Flink, ClickHouse, WebSocket, Postgres</summary>
+<summary>Routine choices: HTTP, Kafka, Flink, ClickHouse, WebSocket, Postgres</summary>
 
+- **Publishing: HTTP POST**, not WebSocket. Updates are one-way and only every 4 s, so **any Ingest node can take any update**, with no connections to move on a deploy. If the driver app already keeps a connection open (e.g. for dispatch), send updates over that instead.
 - **Location stream: Kafka**, not Redis. Redis would hold current positions, but **a crashed minute couldn't be replayed**.
 - **Stream processing: Flink**, not Kafka Streams. Flink's watermark **covers all partitions**, so one clock closes a minute everywhere.
 - **History: ClickHouse**, not Druid or TimescaleDB. It **sums H3 cells in SQL and writes Parquet to S3 itself**; Druid needs a separate export path, and TimescaleDB is slower on billion-row scans.
