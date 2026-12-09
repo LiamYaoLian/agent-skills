@@ -2,7 +2,7 @@
 
 ## 1. Functional Requirements
 - **FR1** Aircraft **report their position** (latitude, longitude, altitude, speed, heading) **every second**.
-- **FR2** Controller screens **show the live position** of all tracked aircraft.
+- **FR2** Controller screens **show the live position** of every tracked aircraft **in their viewport** (the map area on screen).
 - **FR3** The system **detects separation violations** (two aircraft too close in 3D) and **alerts controllers**.
 - **FR4** Controllers **look up a flight's details** and its **track over the last 24 h**.
 - **Assumption:** two aircraft are too close when they are within 3 nautical miles (NM) near airports, or 5 NM elsewhere, horizontally **and** 1,000 ft vertically.
@@ -23,7 +23,7 @@
 | **Correctness** | **No missed violation**: every two tracked aircraft that are too close are alerted. |
 | **Fault tolerance** | **No silent failure**: if positions or alerts stop updating, screens say so **within 5 s**. One failed server interrupts them for **15 s** at most. |
 
-**Not prioritized:** availability (covered under fault tolerance), durability (the next report replaces a lost one), audit (alerts are saved, nothing more is required), security (closed network), fairness (every screen gets the same data), low cost (a handful of servers).
+**Not prioritized:** availability (covered under fault tolerance), durability (the next report replaces a lost one), audit (alerts are saved, nothing more is required), security (closed network), fairness (only 30 screens, all served alike), low cost (a handful of servers).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
@@ -33,7 +33,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | 1 | No two aircraft may get too close unnoticed, even if one stops reporting. | **Every second, find each aircraft's neighbors** with Redis `GEOSEARCH`, then compare altitudes. | Checking an aircraft only when it reports: one that goes silent is never checked again. Comparing all pairs: 10× the aircraft means 100× the work. | Controllers are alerted once the limit is broken, not before; a wider alert distance would warn earlier |
 | 2 | Screens and alerts need the same fresh positions, without waiting for a database or for each other. | **The latest positions are in Redis**, kept current by **their own Kafka consumer**. The Display Service and Conflict Detector both **read them there**. | Each service building its own copy from Kafka: the same logic twice, and the two can disagree. One service for both: a stuck check would freeze the screens. Reading from Postgres: live reads would compete with history writes. | Both depend on Redis: while it fails over (~10 s), positions and alerts stop, and screens say so |
 | 3 | A broken pipeline looks just like a quiet sky. | **Heartbeats travel the same path as reports**, and **the screen itself** warns when they get old. | Watching Kafka consumer lag: it stays at 0 when reports stop arriving. | A brief stall shows a warning |
-| 4 | Connections and servers fail mid-stream. | **Every connection starts with a full snapshot** from Redis, so **any Display Service instance** can serve any screen. | Replaying missed messages: needs sequence numbers, to deliver positions that are already old. | A few seconds without updates while a screen reconnects |
+| 4 | Connections and servers fail mid-stream. | **Every connection starts with the client's viewport and a full snapshot** of it from Redis, so **any Display Service instance** can serve any screen. | Replaying missed messages: needs sequence numbers, to deliver positions that are already old. | A few seconds without updates while a screen reconnects |
 
 ## 4. Constraints
 Assumed numbers for one facility, with expected growth already included.
@@ -49,10 +49,15 @@ Assumed numbers for one facility, with expected growth already included.
 - gRPC `ReportPositions(stream {station_id, reports:[{aircraft_id, flight_number // e.g. UAL123, position}]})`: one stream per ground station, with **a message every second even if it hears no aircraft**.
 
 **Live positions and alerts (FR2, FR3)**
-- `GET /airspace/stream -> text/event-stream`: first a `snapshot`, then an `update` every 250 ms with the aircraft that changed. Both contain:
-  - `aircraft:[{aircraft_id, flight_number, position, status // active, estimated (reports are missing) or lost}]`
-  - `alerts:[{aircraft_ids // the pair that is too close}]`: always **all active ones**
-  - `health:{positions_as_of // newest heartbeat of the slowest partition, alerts_as_of // data time of the last completed check, silent_stations}`
+- `WebSocket /airspace`
+  - Client sends `{viewport:{min_lat, min_lng, max_lat, max_lng}}` on connecting and **whenever the controller pans or zooms**.
+  - Server answers each viewport with a `snapshot`, then sends an `update` every 250 ms with the aircraft that changed.
+
+Server messages contain:
+- `aircraft:[{aircraft_id, flight_number, position, status // active, estimated (reports are missing) or lost}]`: those **in the viewport or in an active alert**
+- `removed_aircraft_ids`: left the viewport or no longer tracked, in an `update` only
+- `alerts:[{aircraft_ids // the pair that is too close}]`: always **all active ones, even outside the viewport**
+- `health:{positions_as_of // newest heartbeat of the slowest partition, alerts_as_of // data time of the last completed check, silent_stations}`
 
 **Look up a flight (FR4)**
 - `GET /aircraft/{aircraft_id} -> {last_position, flight_plan // null if none was filed}`
@@ -97,7 +102,8 @@ flowchart TB
 
   GS --> IN --> K
   K --> PU --> RD
-  RD --> DS --> CL
+  RD --> DS
+  DS <-->|viewport, live updates| CL
   RD <--> CD
   CD -->|alert history| PG
   K --> HW --> PG
@@ -122,13 +128,14 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 3. The **History Writer**, a separate consumer, **saves** them to **Postgres** `track_points`.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
-1. The **Client connects** to the **Display Service**, which **sends a full snapshot** from **Redis**.
-2. The **Display Service reads Redis** every 250 ms and **pushes** what changed.
-3. If the data is over 4 s old, the **Client shows a warning** and **reconnects**.
+1. The **Client connects** to the **Display Service** over WebSocket and **sends its viewport**, again on every pan or zoom.
+2. The **Display Service sends a full snapshot** of that viewport from **Redis**.
+3. The **Display Service reads Redis** every 250 ms and **pushes** what changed in each client's viewport.
+4. If the data is over 4 s old, the **Client shows a warning** and **reconnects**.
 
 **FR3 Detect separation violations** (decision 1)
 1. Every second, the **Conflict Detector searches Redis** for the aircraft near each one with `GEOSEARCH`, **compares** their altitudes, and **writes** the violations back to Redis.
-2. The **Display Service picks them up** in its next Redis read and **pushes** alerts to every **Client**.
+2. The **Display Service picks them up** in its next Redis read and **pushes** alerts to every **Client**, whatever its viewport.
 3. The **Conflict Detector** also **saves** them to **Postgres** `conflict_alerts`, in the background, so a slow database never delays an alert.
 
 **FR4 Look up a flight**
@@ -151,12 +158,12 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 Redis and separate consumers are decision 2. The rest could be swapped without changing the design:
 
 <details>
-<summary>Routine choices: Kafka, alerts without Kafka, TimescaleDB, SSE, gRPC</summary>
+<summary>Routine choices: Kafka, alerts without Kafka, TimescaleDB, WebSocket, gRPC</summary>
 
 - **Stream: Kafka**, not direct calls from the Ingest Service. Each consumer reads **at its own pace** and can **replay what it missed**.
 - **Alerts: written directly** to Redis and Postgres, not through Kafka. There are few of them, and screens only need **the current ones**, so there's nothing to buffer or replay.
 - **Tracks: TimescaleDB**, not Cassandra. It's a Postgres extension, so there's **one database to run**, and dropping old hours is cheap.
-- **Push: SSE**, not WebSocket. Every screen gets the same data, so traffic is **one-way**.
+- **Push: WebSocket**, not SSE. Clients send a new viewport on every pan or zoom, so traffic is **two-way**. With SSE, each change would be a separate request that has to reach the instance holding the stream.
 - **Reports: gRPC**, not WebSocket. Both ends are servers owned by different teams, and gRPC gives them **a typed contract**.
 
 </details>
@@ -171,11 +178,11 @@ The main risk is **checking positions that are out of date**. Silent aircraft ar
 | **A violation is brief.** | **A check every second** is enough: even two aircraft flying head-on at 600 knots each stay within 3 NM of each other for ~18 s. | A check every 10 s: cheaper, but misses the 2 s alert target. |
 
 ### Fault tolerance: no silent failure (decisions 2, 3, 4)
-The main risk is **a screen that looks normal but is out of date**. To catch it, Ingest publishes **a heartbeat for every ground station message**, even an empty one, to each Kafka partition. The Position Updater copies it to Redis, and the Conflict Detector stamps each result with it, **even when it finds no violation**. A stop anywhere therefore makes the data look old, which triggers the warning in FR2 step 3.
+The main risk is **a screen that looks normal but is out of date**. To catch it, Ingest publishes **a heartbeat for every ground station message**, even an empty one, to each Kafka partition. The Position Updater copies it to Redis, and the Conflict Detector stamps each result with it, **even when it finds no violation**. A stop anywhere therefore makes the data look old, which triggers the warning in FR2 step 4.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **A Display Service instance crashes or hangs.** | Its screens **reconnect to another instance**, which reads the same Redis. (If an Ingest Service instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | Keeping each screen's state on one instance: it's lost with the instance. |
+| **A Display Service instance crashes or hangs.** | Its screens **reconnect to another instance** and **resend their viewport**; it reads the same Redis. (If an Ingest Service instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | Saving viewports in Redis: a write on every pan, for something the client already knows. |
 | **A Position Updater instance crashes.** | Kafka gives its partitions to **another instance** in ~10 s, and screens show the warning until then. | Two instances writing the same data: no gap, but they must not overwrite each other. |
 | **A Conflict Detector instance crashes or hangs.** | Two run at once, so **the other one's alerts still arrive**. A result over 4 s old is ignored. If both stop, screens keep showing positions and warn that alerts are old. | One detector with failover: no alerts until it takes over. |
 | **Redis fails.** | **A replica takes over** in ~10 s. Meanwhile, screens keep the last picture and **show the warning**. New reports then fill any gap within a second or two. | Falling back to Postgres: positions there may be just as old, and it's a second path to test. |
@@ -192,7 +199,7 @@ Reading live positions from Redis (decision 2) meets the 1 s and 2 s targets. Tr
 One facility is small, so nothing needs sharding:
 - **Conflict checks:** 500 aircraft × 2 detectors is 1,000 `GEOSEARCH`es/s.
 - **Redis:** that plus ~1,500 reports/s and 8 full reads/s from 2 Display Service instances (~75 KB each), far below one server's limit.
-- **Screens:** 30 × 500 updates/s × ~100 B is ~1.5 MB/s.
+- **Screens:** at most 30 × 500 updates/s × ~100 B, ~1.5 MB/s, if every viewport shows every aircraft. Each instance reads Redis once per update and **filters by viewport in memory**.
 - **Tracks:** up to 43M rows, ~4 GB, for 24 h.
 
 **If requirements grow:** for more facilities, run **one copy of the system per facility**, each also tracking aircraft just outside its border. For ~99.999% availability, run **two fully separate copies** and show alerts from both.
