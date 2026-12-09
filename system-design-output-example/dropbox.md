@@ -216,21 +216,21 @@ The main risk is **our own cleanup deleting a chunk that's still in use**. Three
 | **An upload is interrupted.** | **Nothing is visible until the commit**, and `user_chunks` records what landed. | Upload sessions with heartbeats: more state for the same result. |
 
 ### Low cost: storage under half of S3 Standard
-~2 EB (500M users × 4 GB) is **~$40M/month** at S3 Standard prices.
-- **Tiering:** Intelligent-Tiering cuts the price to about half after 30 days without reads and under a fifth after 90, with no retrieval delay. If **~70% of bytes go cold (assumed)**, the blended cost is **~40% of Standard**.
-- **Dedup within a user:** copies and versions share chunks.
+~2 EB (500M users × 4 GB) is ~$40M/month at S3 Standard prices.
+- **Tiering: S3 Intelligent-Tiering** cuts the price to about half after 30 days without reads and under a fifth after 90, with no retrieval delay. If ~70% of bytes go cold (assumed), the blended cost is ~40% of Standard.
+- **Dedup within a user:** copies and versions **share chunks**.
 - **Not chosen: dedup across users.** Anyone who knows a chunk's hash **could claim its content**, and refcounts would **span shards**.
 
 ### Performance
 Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targets. Two more things are needed:
-- **Checking every chunk in S3** would add **~10 s** to a 50 GB commit (~50k HEADs): **S3 events** record uploads in `uploaded_at` instead.
+- **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs): **S3 events** record uploads in `uploaded_at` instead.
 - **Download reads on the primary** (~18k/s peak) would compete with commits: **replicas** serve them.
 
 ### Scalability: 10× traffic, 5× data (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | **~350 shards** of 2 TB now, **~1,750** at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. A Spanner-like database: no resharding, but a much higher cost per row. |
-| **Connections:** ~100M now, ~1B at 10×. | **~100k per Notification Service instance** (~10k instances at 10×); Redis holds ~100 GB of subscriptions. After a Redis failover, devices are told to **call `/changes`**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
+| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. A Spanner-like database: no resharding, but a much higher cost per row. |
+| **Connections:** ~100M now, ~1B at 10×. | ~100k per **Notification Service** instance (~10k instances at 10×); **Redis** holds ~100 GB of subscriptions. After a Redis failover, devices are told to **call `/changes`**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
 | **One busy user** (100k files at once). | Commits **queue on the user's `next_seq` lock**, ~5 ms each; **batches of 100** make it ~5 s in total. Each device gets at most **one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
 
 The rest scales out: stateless services, Redis publishes (~70k/s at 10×), and CDN egress (~1 PB/day now, ~10 PB/day at 10×, at negotiated rates).
