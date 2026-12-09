@@ -166,7 +166,7 @@ Blue: client. Green: our services. Yellow: queues and stores. Gray: external. Ex
 <summary>Edge cases: reconnects, node restarts, stalled pipeline</summary>
 
 - **Reconnect:** the client connects to **any node** and gets the last 20 minutes again.
-- **Node restart:** it rereads the last 20 minutes from Kafka, which takes seconds, **before taking traffic**.
+- **Node restart:** it rereads Kafka from 20 minutes before **the newest frame**, not before now, which would find nothing if the pipeline has stalled. It takes traffic **only once it has caught up**, within seconds.
 - **Pipeline stalled:** nodes keep the 20 minutes **up to the newest frame**, not up to now, so the map doesn't drain. Clients show **"stale"** when the newest minute is over 3 min old.
 
 </details>
