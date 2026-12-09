@@ -18,7 +18,7 @@
 | Requirement | Target |
 |---|---|
 | **Durability** | **No committed version lost**: S3's 11 nines for chunks, RPO 0 for metadata, no chunk deleted while a version uses it. |
-| **Correctness** | **Never a lost edit**: a stale `base_version` becomes a conflicted copy. **Atomic commits**, so no half-written files; all devices converge. |
+| **Correctness** | **No edit silently overwritten**: a commit with a stale `base_version` is rejected, and the user resolves the conflict. **Atomic commits**, so no half-written files; all devices converge. |
 | **Low cost** | Storage (~2 EB) **under half the S3 Standard price**. |
 
 **Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived signed URLs), audit (no regulatory need), fairness (rate limits at the gateway).
@@ -30,7 +30,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 |---|---|---|---|---|
 | 1 | A small edit to a 1 GB file shouldn't move 1 GB. | Split files into **content-defined chunks** named by hash; send only new ones. | One object per version: re-sends the whole file. Fixed-size blocks: an insert changes every later block. | ~200 TB of chunk metadata (about a third of the total), plus #5 |
 | 2 | 50 GB uploads get interrupted, and no one may see half a file. | Bytes go **straight to S3**; the file changes only in **one atomic metadata commit**. | Upload proxy: carries the ~14 GB/s peak (400 TB/day) twice, in and out. Upload sessions: more state for the same result. | Tracking which chunks reached S3 |
-| 3 | Two devices edit the same file, maybe offline. | **Optimistic check on `base_version`**: the loser becomes a conflicted copy. | Last writer wins: loses an edit. File locks: offline devices can't take them. | The user merges conflicts by hand |
+| 3 | Two devices edit the same file, maybe offline. | **Optimistic check on `base_version`**: a stale commit is rejected, and **the user resolves the conflict on that device**. | Last writer wins: loses an edit. File locks: offline devices can't take them. Uploading the rejected edit as a second file: clutters every device. | Until it's resolved, the rejected edit exists only on that device |
 | 4 | 100M connected devices must see changes within 10 s and never miss one. | **Push a nudge, pull the data**: a nudge may be lost, but the feed it points to may not. The feed is each file's **current state, ordered by a per-user `seq`**. | Polling every 30 s: ~3M requests/s, and too slow. Changes inside the push: a lost push loses the change. A change log: an extra table of history that devices don't need. | One user's commits run one at a time |
 | 5 | Versions share chunks, so deleting the wrong one destroys files. | **Refcounts updated in the commit transaction**; cleanup takes the same row lock and waits 7 days. | Refcounts updated by background messages: a lost or repeated one makes the count wrong. Deleting at once: races with commits. | Unused chunks are paid for a little longer |
 | 6 | ~0.7 PB of metadata that must commit atomically. | **Shard Postgres by user**, so every commit stays on one shard. | DynamoDB: transactions cap at 100 items, and a 50 GB file touches ~50k chunks. Cassandra: no general multi-row transactions. Spanner-like: much higher cost per row. | Sharing between users, if added, would cross shards |
@@ -151,17 +151,18 @@ sequenceDiagram
   B->>B: download missing chunks (FR2), advance cursor
 ```
 
-1. **Local change:** the client commits it with the **last synced version as `base_version`**. On 409, it saves its copy as a **conflicted copy** (`name (conflicted copy, device, date)`), uploads that as a new file, and downloads the server's version.
+1. **Local change:** the client commits it with the **last synced version as `base_version`**. On 409, it sets the edit aside as a **local copy that doesn't sync**, downloads the server's version, and tells the user.
 2. **Remote change:** on a nudge, the client reads `GET /changes` and makes each file match, **in `seq` order**: deleted → OS trash; newer version → download (FR2); different path → rename. The cursor advances **only after the whole page is applied**.
-3. **Reconnect:** the client always calls `GET /changes` first, so **a lost nudge only delays a change**.
+3. **Conflict:** the user compares the two and keeps the server's version (the local copy is dropped), **commits their own or a merged one as the next version**, or keeps both (the local copy is uploaded as a new file). `base_version` is the version they compared with, so **a newer change gets 409 again** instead of being overwritten.
+4. **Reconnect:** the client always calls `GET /changes` first, so **a lost nudge only delays a change**.
 
 <details>
 <summary>Edge cases: deletes, moves, long-offline devices</summary>
 
 - **Delete vs. edit:** a delete that gets 409 lost to a newer edit: **the edit wins**, and the client downloads it back.
-- **Move to a taken path:** 409, so the client uses **a conflicted-copy name**. Deletes and moves commit like FR1 step 4, without the chunk work.
+- **Move to a taken path:** 409, so the client **adds a number to the name**. Deletes and moves commit like FR1 step 4, without the chunk work.
 - **Path still held locally** by another file: that file gets **a temporary name** first.
-- **Unsynced local edits** to a file that changed remotely: **a conflict** (step 1).
+- **Unsynced local edits** to a file that changed remotely: **a conflict** (step 3). If it was deleted remotely, the user drops the edit or **uploads it as a new file**.
 - **Crash while applying a page:** applying it again is **harmless**. The device's own changes already match its local database, so they need no work.
 - **Long-offline device:** delete records are never removed, so **a cursor never expires**. At ~300 B each, they add at most ~22 TB a year (~3% of metadata), even if all 200M commits a day created files that were later deleted.
 - **New device:** it starts at `cursor=0` and **ignores deletes** of files it never had.
@@ -204,7 +205,7 @@ The main risk is **our own cleanup deleting a chunk that's still in use**. Three
 
 **Metadata** has a **synchronous replica** in another AZ and point-in-time restore.
 
-### Correctness: no lost edits, no partial files (decisions 2, 3, 4)
+### Correctness: no overwritten edits, no partial files (decisions 2, 3, 4)
 The main risk is **two devices changing the same file**; the `base_version` check settles it (decision 3). Atomic commits prevent partial files (decision 2), and `/changes` covers lost nudges (decision 4). Two subtler cases remain:
 
 | Issue | Resolution | Not chosen, and why |
