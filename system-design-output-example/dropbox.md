@@ -77,7 +77,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 ## 6. Database Schema
 | Store / table | Fields |
 |---|---|
-| Postgres `change_counters` | user_id (PK, shard key), next_seq, purged_through_seq (highest `last_seq` among purged tombstones) |
+| Postgres `change_counters` | user_id (PK, shard key), next_seq (number for the user's next change), purged_through_seq (highest `last_seq` among purged tombstones) |
 | Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user among live files), latest_version, size, last_seq (`seq` of its latest change; indexed with user_id for `/changes`), deleted_at (a deleted file stays 30 days as a tombstone, so devices see the delete) |
 | Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), size, created_at |
 | Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (committed versions that list it), uploaded_at (null until its upload lands), zero_since (when refcount last became 0, or an upload last asked for it) |
@@ -210,7 +210,7 @@ The main risk is **two devices changing the same file**; the `base_version` chec
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | `next_seq` is a row **locked until the commit ends**, so `seq` follows commit order. | A database sequence: numbers can commit out of order. |
+| **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | Each commit takes its `seq` from one row per user and **holds that row until it finishes**, so 105 can't commit before 104. | A database sequence: numbers can commit out of order. |
 | **One device deletes a file another just edited.** | The delete carries `base_version` too, so it gets 409 and **the edit wins**. | Delete always wins: loses the edit. |
 
 ### Low cost: storage under half of S3 Standard
@@ -221,14 +221,14 @@ The main risk is **two devices changing the same file**; the `base_version` chec
 
 ### Performance
 Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targets. Two more things are needed:
-- **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs): **S3 events** record uploads in `uploaded_at` instead.
-- **Download reads on the primary** (~18k/s peak) would compete with commits: **replicas** serve them.
+- **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs). Instead, **S3 reports each upload as it lands**, and we record it in `uploaded_at`.
+- **Download reads on the primary** (~18k/s peak) would compete with commits, so **replicas serve them**.
 
 ### Scalability: 10× traffic, 5× data (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
-| **Connections:** ~100M now, ~1B at 10×. | ~100k per **Notification Service** instance (~10k instances at 10×); **Redis** holds ~100 GB of subscriptions. After a Redis failover, devices are told to **call `/changes`**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
-| **One busy user** (100k files at once). | Commits **queue on the user's `next_seq` lock**, ~5 ms each; **batches of 100** make it ~5 s in total. Each device gets at most **one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
+| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×. Each user's shard is looked up, not computed, so **users can move to a new shard one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
+| **Connections:** ~100M now, ~1B at 10×. | **Any instance can serve any device**, so we just add instances (~100k connections each, ~10k instances at 10×). Each subscribes in Redis to its users' channels (~100 GB in total at 10×). A Redis failover can lose nudges, so **devices then check `/changes` themselves**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
+| **One busy user** (100k files at once). | One user's commits run one at a time, since each takes the next `seq` from the same row (~5 ms each, so ~8 min for 100k). **Committing 100 files at once** cuts that to ~5 s. Their other devices get **at most one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
 
 The rest scales out: stateless services, Redis publishes (~70k/s at 10×), and CDN egress (~1 PB/day now, ~10 PB/day at 10×, at negotiated rates).
