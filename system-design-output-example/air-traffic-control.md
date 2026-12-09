@@ -6,7 +6,8 @@
 - **FR3** The system **detects separation violations** (two aircraft too close in 3D) and **alerts controllers**.
 - **FR4** Controllers **look up a flight's details** and its **track over the last 24 h**.
 - **Assumption:** two aircraft are too close when they are within 3 nautical miles (NM) near airports, or 5 NM elsewhere, horizontally **and** 1,000 ft vertically.
-- **Out of scope:** more than one facility, ground stations (another team), changing how often aircraft report, filing flight plans, spoofed reports, aircraft on the ground, predicting violations, advice on resolving them, long-term track storage, own user/auth.
+- **Assumption:** flight plans are filed in another team's system, which loads them into our `flight_plans` table.
+- **Out of scope:** more than one facility, ground stations (another team), changing how often aircraft report, spoofed reports, aircraft on the ground, predicting violations, advice on resolving them, long-term track storage, own user/auth.
 
 ## 2. Non-Functional Requirements
 
@@ -73,11 +74,11 @@ Assumed numbers for one facility, with expected growth already included.
 | Redis `aircraft_locations` (geo set) | aircraft_id, lat, lng (current or estimated) |
 | Redis `aircraft` (hash) | aircraft_id (key), flight_number, position (last reported), status |
 | Redis `heartbeats` (hash) | partition + station_id (key), heard_at |
-| Kafka `conflict_checks` (one message per check, even if it finds nothing) | detector_id, data_as_of (`positions_as_of` when it read Redis), alerts: [aircraft_ids] |
+| Redis `conflict_checks` (hash, overwritten by every check, even if it finds nothing) | detector_id (key), data_as_of (`positions_as_of` when it read Redis), alerts: [aircraft_ids] |
 | Postgres `track_points` (TimescaleDB extension, partitioned by hour) | aircraft_id + report_time (PK), lat, lng, altitude, speed, heading |
 | Postgres `flight_plans` | flight_id (PK), flight_number + departure_time (index), aircraft_type, origin, destination |
 | Postgres `zones` | zone_id (PK), boundary, min_separation_nm (3 or 5) |
-| Postgres `conflict_alerts` | alert_id (PK), aircraft_id_a, aircraft_id_b, detected_at (index), resolved_at |
+| Postgres `conflict_alerts` | alert_id (PK), aircraft_id_a + aircraft_id_b (unique while `resolved_at` is null), detected_at (index), resolved_at |
 
 ## 7. High-Level Architecture
 ```mermaid
@@ -86,38 +87,33 @@ flowchart TB
   IN["<b>Ingest Service</b><br/>validates reports"]
   K[("<b>Kafka</b><br/>position reports")]
   PU["<b>Position Updater</b><br/>keeps the latest positions"]
-  RD[("<b>Redis</b><br/>latest positions")]
+  RD[("<b>Redis</b><br/>latest positions<br/>and alerts")]
   DS["<b>Display Service</b><br/>pushes live positions<br/>and alerts"]
   CD["<b>Conflict Detector</b><br/>finds aircraft too close"]
-  KA[("<b>Kafka</b><br/>conflict checks")]
-  AW["<b>Alert Writer</b><br/>stores alerts"]
   CL(["<b>Client</b>"])
   HW["<b>History Writer</b><br/>stores tracks"]
   PG[("<b>Postgres</b><br/>tracks, plans,<br/>zones, alerts")]
   FS["<b>Flight Service</b><br/>flight lookups"]
-  FP(["<b>Flight plan system</b><br/>external"])
 
   GS --> IN --> K
   K --> PU --> RD
   RD --> DS --> CL
-  RD --> CD --> KA
+  RD <--> CD
+  CD -->|alert history| PG
   K --> HW --> PG
-  KA --> DS
-  KA --> AW --> PG
   CL -->|looks up a flight| FS
-  FP -->|flight plans| FS
   FS --> PG
 
   classDef external fill:#eeeeee,stroke:#888888,color:#222222
   classDef client fill:#dcfce7,stroke:#16a34a,color:#222222
   classDef service fill:#dbeafe,stroke:#3b82f6,color:#222222
   classDef store fill:#fef3c7,stroke:#d97706,color:#222222
-  class GS,FP external
+  class GS external
   class CL client
-  class IN,PU,DS,CD,HW,AW,FS service
-  class K,KA,RD,PG store
+  class IN,PU,DS,CD,HW,FS service
+  class K,RD,PG store
 ```
-Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned by other teams.
+Green: client. Blue: our services. Yellow: stores. Gray: external, owned by another team.
 
 ## 8. How Each Functional Requirement Works
 **FR1 Report positions** (decision 2)
@@ -131,9 +127,9 @@ Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned
 3. If the data is **over 4 s old**, the client shows a warning and reconnects.
 
 **FR3 Detect separation violations** (decision 1)
-1. Every second, the Conflict Detector `GEOSEARCH`es Redis for the aircraft near each one, compares their altitudes, and publishes the violations to Kafka.
-2. The Display Service consumes them and pushes alerts to all clients.
-3. The Alert Writer, **a separate consumer**, saves them to `conflict_alerts`.
+1. Every second, the Conflict Detector `GEOSEARCH`es Redis for the aircraft near each one, compares their altitudes, and writes the violations back to Redis.
+2. The Display Service picks them up in its next Redis read and pushes alerts to all clients.
+3. The Conflict Detector also saves them to Postgres `conflict_alerts`, **in the background**, so a slow database never delays an alert.
 
 **FR4 Look up a flight**
 1. The Flight Service reads the track from `track_points` and the flight plan from `flight_plans`.
@@ -144,7 +140,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned
 - **Late or repeated report:** the Position Updater **skips it** if its `report_time` isn't newer than the one in Redis. Ingest drops any that is over 2 s ahead or 10 s behind.
 - **Missing reports:** after 1 s, the Position Updater **estimates the position** from the last speed and heading; after 3 s, screens mark it `estimated`. After 60 s, the aircraft is `lost`: no longer checked, but **still on screen** until 10 min after its last report.
 - **Flicker:** an alert clears only after **3 checks in a row** without it.
-- **Duplicate alerts:** two detector instances report the same violation, so the Alert Writer keeps **one open row per pair**.
+- **Duplicate alerts:** two detector instances report the same violation, so a unique index allows only **one open row per pair**.
 - **Redis loses its data:** the Position Updater **replays the last 10 min** from Kafka.
 
 </details>
@@ -155,9 +151,10 @@ Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned
 Redis and separate consumers are decision 2. The rest could be swapped without changing the design:
 
 <details>
-<summary>Routine choices: Kafka, TimescaleDB, SSE, gRPC</summary>
+<summary>Routine choices: Kafka, alerts without Kafka, TimescaleDB, SSE, gRPC</summary>
 
 - **Stream: Kafka**, not direct calls from the Ingest Service. Each consumer reads **at its own pace** and can **replay what it missed**.
+- **Alerts: written directly** to Redis and Postgres, not through Kafka. There are few of them, and screens only need **the current ones**, so there's nothing to buffer or replay.
 - **Tracks: TimescaleDB**, not Cassandra. It's a Postgres extension, so there's **one database to run**, and dropping old hours is cheap.
 - **Push: SSE**, not WebSocket. Every screen gets the same data, so traffic is **one-way**.
 - **Reports: gRPC**, not WebSocket. Both ends are servers owned by different teams, and gRPC gives them **a typed contract**.
@@ -184,7 +181,7 @@ The main risk is **a screen that looks normal but is out of date**. To catch it,
 | **Redis fails.** | **A replica takes over** in ~10 s. Meanwhile, screens keep the last picture and **show the warning**. New reports then fill any gap within a second or two. | Falling back to Postgres: positions there may be just as old, and it's a second path to test. |
 | **The same bad report crashes every consumer**, since all read it. | **Each report is handled in isolation**: one that fails is skipped and counted. Page on the first. | Restart and retry: it crashes on the same report again. |
 | **One ground station goes silent.** | Screens list it in **`silent_stations`**. Aircraft no other station hears show as `estimated`, then `lost`. Page after 10 s. | Hiding silent aircraft: they're still in the air. |
-| **Postgres is down.** | **Positions and alerts continue**, since the detector keeps `zones` in memory; lookups fail. Afterwards, the History Writer and Alert Writer **catch up from Kafka**. Warn when either is over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
+| **Postgres is down.** | **Positions and alerts continue**, since the detector keeps `zones` in memory; lookups fail. Afterwards, the History Writer **catches up from Kafka**, and the detector **retries unsaved alerts** from memory (a restart loses them from the history only). Warn when either is over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
 
 **Assumed:** Kafka (3 brokers) stays up. If it doesn't, screens show the warning and controllers fall back to manual procedures.
 
