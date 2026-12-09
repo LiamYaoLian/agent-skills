@@ -10,6 +10,7 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 **Choose the simplest design that meets the requirements.** Start from the naive design, and add a service, store, copy or mechanism only if a requirement or a section 4 number fails without it.
 - **Don't invent the need for it.** If the user gives no scale, assume the smallest scope that is realistic for that system: one facility for air traffic control, not the whole country (but all users for Dropbox). Likewise, don't set targets stricter than the system needs.
 - **Larger scope is a footnote:** say what it would add (more regions, a second full copy) in a line or two at the end of Scalability, and don't design it.
+- **Use a queue where a direct write falls short:** to absorb bursts, replay what was missed, hand off slow work, or feed several consumers a heavy stream.
 - **Merge services that do the same job, but not queue consumers that do different ones** (live display, conflict checks, storage), even at low traffic: kept separate, each reads at its own pace, and one that is slow or crashes doesn't stop the others.
 
 **Be brief and clear.**
@@ -20,7 +21,7 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 
 **Make the important parts stand out.** A reviewer or interviewer should find what to judge without digging:
 - **Main path in view, minor detail folded.** Keep visible what the design stands or falls on: the key decisions, the normal flow, the biggest risks. Put the rest right below the part it belongs to, in a `<details>` block whose `<summary>` names what's inside (`Edge cases: late events, abandoned uploads`); leave a blank line after `</summary>` and before `</details>` so the Markdown renders. Fold edge cases, secondary endpoints, paging and expiry rules, and routine tech choices. Never fold something a key decision depends on, and cut detail nobody would ask about instead of folding it. Inside the block, start each bullet with a bold label for its case (**Late S3 event:**) and bold the outcome or rule to check (**409**, **last wins**), so a reviewer who opens it can scan for what needs review.
-- **Bold only what the reader should remember:** a keyword or a number, not a whole sentence, and at most two or three per line. Sections 1–4, 8 and 9 say what to bold. This applies to folded text too. Bold text must say something on its own: what is done or guaranteed (**any instance can serve any device**), not just a component's name (**Redis**), except in the section 7 diagram. If most of a line is bold, nothing stands out.
+- **Bold only what the reader should remember:** a keyword or a number, not a whole sentence, and at most two or three per line. Sections 1–4, 8 and 9 say what to bold. This applies to folded text too. Bold text must say something on its own: what is done or guaranteed (**any instance can serve any device**), not just a component's name (**Redis**). The section 7 diagram and the section 8 steps are exceptions, with their own rules. If most of a line is bold, nothing stands out.
 
 **User / identity:** unless the system *is* IAM (auth, accounts, sessions, permissions), do not design user storage, signup, login, or identity. Assume a User Service owned by another team that you call for user ids and profile lookups; treat auth as a gateway concern (validated token / caller identity passed in). Put "own user/auth" under Out of scope. For any service another team owns, say what you call it for and stop there: not how it works inside, and not as the mechanism behind your own design.
 
@@ -70,21 +71,24 @@ One line per endpoint, mapped to its FR, as `METHOD /path?params -> response`: g
 One table with a row per persistent store and entity (not tokens in a URL or in-memory state), named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Add a storage setting (format, partitioning, TTL) only when a design decision depends on it (e.g. Parquet, because reconciliation scans columns); leave out partition counts, replication factors and the like.
 
 ## 7. High-Level Architecture
-A Mermaid `flowchart` showing the client, gateways, services, queues, caches, stores and external systems. A reader should see the names first:
+A Mermaid `flowchart` showing the client, gateways, services, queues, caches, stores and the external systems a main flow goes through. A reader should see the names first:
 - **Each node is a bold name, then its role in 2–5 words on the next line:** `AS["<b>Airspace Service</b><br/>live positions, conflict checks"]`. Leave out instance counts, protocols, intervals and mechanisms; other sections have them. Use the same names in the text.
 - **Color by kind** with `classDef` (client, our services, stores, external systems), with a one-line legend below. Call the client `Client`, and write "external" on systems other teams own.
 - **Label an arrow** only if what it carries isn't obvious. Use `flowchart TB` if left to right would be more than about 5 nodes wide, since GitHub shrinks wide diagrams until the text is hard to read.
+
+If an external system only supplies data the design reads, such as reference data loaded into a table, leave it out of the diagram and say where the data comes from in a one-line assumption in section 1.
 
 No list describing the components: section 8 explains them.
 
 ## 8. How Each Functional Requirement Works
 For each FR, the main path as numbered steps, usually 1–4, each usually **one sentence: which component does what, and where the data goes next**. Take more only where a key decision needs it, such as what one transaction contains. Use a Mermaid `sequenceDiagram` instead only if the order of calls is hard to follow in text.
 - **Write it the way you'd say it in an interview:**
-  - Good: "The Ingest Service validates reports and publishes them to Kafka, **partitioned by `aircraft_id`** to preserve per-aircraft order."
+  - Good: "The **Ingest Service validates** reports and **publishes** them to **Kafka**, partitioned by `aircraft_id` to preserve per-aircraft order."
   - Too wordy: "**Receive:** ground stations stream reports to the Ingest Service, which drops invalid ones, including any with a `report_time` over 2 s ahead or 10 s behind. **Publish:** it writes the rest to Kafka."
-- **Name the concrete operation** (`GEOADD`, partition key, conditional `UPDATE`), and give a reason only if it isn't obvious, in a few words. Bold only the mechanism or guarantee the design relies on, with no label in front of the step.
+- **Bold the components and what each one does**, so the bold words alone read as the flow: Ingest Service validates, publishes, Kafka. Leave reasons and conditions plain, and put no label in front of the step.
+- **Name the concrete operation** (`GEOADD`, partition key, conditional `UPDATE`), and give a reason only if it isn't obvious, in a few words.
 - **Keep a detail in a step only if the main path or a key decision needs it.** A 409 on a stale `base_version` stays, because it's how conflicts are caught; the exact range of valid timestamps doesn't. Validation rules, thresholds, retries and failure handling often don't need to be there: fold those a reviewer is likely to ask about, one or two sentences each, or put them in the deep dive.
-- **Follow a message to every consumer:** if several consumers read the same topic, give each its own step under the FR that publishes it ("The History Writer, a separate consumer, writes them to `track_points`"). A longer async pipeline that one FR starts and another reads (e.g. aggregation) gets its own block right after the FR that starts it.
+- **Follow a message to every consumer:** if several consumers read the same topic, give each its own step under the FR that publishes it ("The **History Writer**, a separate consumer, **saves** them to **Postgres** `track_points`"). A longer async pipeline that one FR starts and another reads (e.g. aggregation) gets its own block right after the FR that starts it.
 
 ## 9. Deep Dive
 First a **Component tech choices** subsection with the routine choices only, folded: one line per store, queue, stream processor, cache and batch job on the data path that section 3 doesn't already settle, naming what was chosen, the one or two main alternatives, and why not (e.g. "Raw log: S3, not a ClickHouse table or Cassandra: …"). Above the fold, one line says which components section 3 covers. Other subsections refer to it instead of repeating it. If a key decision needs a fuller comparison, give it its own short table right after this subsection. For batch compute choices (e.g. ClickHouse reading S3 vs Spark), use [references/tech-choices.md](references/tech-choices.md). Then one subsection per requirement picked in section 2, titled with that requirement, then one for performance, and last one for scalability (using the section 4 numbers). In each, start with the biggest risk to that target, then explain how the design meets it and what tradeoff it costs; order items by importance. In each item, bold the decision or mechanism first (**S3 Intelligent-Tiering**, **stays locked until the commit ends**). Bold a number only if it's the reason an option was ruled out (polling: **~3M requests/s**), not if it only describes the result (prices, shard counts, estimated savings). In tables, bold the issue and the key words of its resolution; leave the rejected options plain. Under fault tolerance, correctness and scalability, write each item as issue → resolution → not chosen (a reasonable option you rejected, if there is one, and why not), e.g. as a table. If a key decision already settles an issue, name the decision in one line instead of giving it a row. Consistency vs. availability gets no subsection: section 2 states each operation's choice, and section 8 shows the mechanism. Pull in whichever of these apply to that requirement, for example:
@@ -94,7 +98,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 
 ## Before you finish
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
-1. **Simplicity:** try removing or merging each service, store, copy and mechanism. If the requirements are still met, leave it out.
+1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met, leave it out.
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
 3. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
 4. **Clarity:** a newcomer could follow every name and step.
