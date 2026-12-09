@@ -35,7 +35,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | 3 | Two aircraft 45 NM apart can be in conflict 120 s later. | Every second, **one process per half** compares **predicted paths, solved exactly**. | Current distance only: no warning time. Testing the paths every 5 s: 24× the work, and can skip a brief conflict. Splitting the airspace across processes: pairs at the edges need extra coordination. | Straight-line prediction: late alerts in turns, false ones when a climb is about to level off |
 | 4 | Aircraft cross borders between facilities, and the links between facilities can fail. | **Each region works alone**, tracking aircraft up to **50 NM beyond its border** from the reports themselves. | One national system: a network cut blinds facilities. Regions exchanging tracks: border conflicts are missed when the link is down. | Aircraft near a border are processed twice |
 | 5 | Reports arrive late, repeated, or not at all. | Keep **one track per aircraft**, **predict it forward** while reports are missing, and **never remove it silently**. | Showing the latest report: at 600 kt, a 10 s old one is 1.7 NM off. Resending lost reports: the next one is fresher. | A predicted position can be wrong, so it's marked |
-| 6 | Positions must reach screens in under 1 s, yet be kept for 24 h. | **The live path is a log plus memory**; databases only read from the log. | Writing to a database that screens poll: a slow database would freeze the display. | A restarted process must rebuild its memory from the log |
+| 6 | Positions must reach screens in under 1 s, yet be kept for 24 h. | **The live path is a replayable stream (Kafka) plus memory**; databases are only filled from the stream. | Writing to a database that screens poll: a slow database would freeze the display. | A restarted process must rebuild its memory from the stream |
 
 ## 4. Constraints
 Assumed numbers, with expected growth (drones, air taxis) already included.
@@ -125,7 +125,7 @@ flowchart LR
 **FR1 Report positions** (decisions 1, 2, 4)
 1. **Send:** each ground station streams what it hears to **both halves** of every region it covers.
 2. **Validate:** Ingest drops impossible reports and those outside the region's **50 NM margin**.
-3. **Log:** it writes the rest to `position_reports`, keyed by aircraft, so **all copies of a report reach the same Tracker**.
+3. **Publish:** it writes the valid reports to the Kafka topic `position_reports`, keyed by aircraft, so **all copies of a report reach the same Tracker**.
 4. **Heartbeat:** every 250 ms, Ingest also writes a heartbeat to **every partition**, with the **stations it heard from** in the last 2 s.
 
 **Tracking** (feeds FR2–FR4; decision 5)
@@ -182,7 +182,7 @@ The two halves, the single Detector, and keeping databases off the live path are
 <details>
 <summary>Routine choices: Kafka, Tracker, TimescaleDB, in-memory state, WebSocket</summary>
 
-- **Log: Kafka** (3 brokers per half), not UDP multicast. A restarted process can **replay what it missed**.
+- **Stream: Kafka** (3 brokers per half), not UDP multicast. A restarted process can **replay what it missed**.
 - **Tracker: our own service**, not Flink. Its state is **rebuilt from the last 60 s of reports**, so it doesn't need Flink's checkpoints.
 - **Track history: TimescaleDB**, not Cassandra. One server per half is enough, and the team **already runs Postgres**.
 - **Latest tracks: memory in each instance**, not Redis. It's ~9 MB (9k tracks × ~1 KB), and Redis would be **one more thing to fail**.
