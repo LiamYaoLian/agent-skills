@@ -52,7 +52,7 @@ Assumed numbers for one facility, with expected growth already included.
 - `GET /airspace/stream -> text/event-stream`: first a `snapshot`, then an `update` every 250 ms with the aircraft that changed. Both contain:
   - `aircraft:[{aircraft_id, flight_number, position, status // active, estimated (reports are missing) or lost}]`
   - `alerts:[{aircraft_ids // the pair, type // predicted or current, seconds_to_violation}]`: always **all active ones**
-  - `health:{positions_as_of, alerts_as_of, silent_stations}`
+  - `health:{positions_as_of // newest heartbeat, alerts_as_of // data time of the last completed check, silent_stations}`
 
 **Look up a flight (FR4)**
 - `GET /aircraft/{aircraft_id} -> {last_position, flight_plan // null if none was filed}`
@@ -95,46 +95,35 @@ flowchart LR
 
 ## 8. How Each Functional Requirement Works
 **FR1 Report positions** (decision 3)
-1. **Send:** ground stations stream the reports they hear to Ingest.
-2. **Validate:** Ingest drops impossible values and any `report_time` over **2 s ahead or 10 s behind**.
-3. **Publish:** it writes valid reports to Kafka, plus **a heartbeat for each station message**, even an empty one.
-4. **Change the interval:** a supervisor's `PUT` updates `zones`, and the ground station team passes it on to aircraft.
+1. **Receive:** ground stations stream reports to Ingest, which drops invalid ones, including any with a `report_time` over 2 s ahead or 10 s behind.
+2. **Publish:** Ingest writes the rest to Kafka, plus **a heartbeat for each station message**, even an empty one.
+3. **Configure:** a supervisor's `PUT` updates the interval in `zones`, and the ground station team passes it on to aircraft.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
-1. **Update:** each Airspace Service instance reads **all** reports and keeps the latest per aircraft, ignoring any whose **`report_time` isn't newer**. That handles both repeats and late arrivals.
-2. **Estimate:** after **3 missed intervals**, an aircraft is marked `estimated` and moved along its last course. After 60 s it's marked `lost`, and **stays on screen for 10 min** at its last reported position.
-3. **Push:** a screen connects to either instance and gets **a full snapshot, then changes** every 250 ms. It receives all aircraft, so panning and zooming need no server call.
-4. **Warn:** the screen shows "not updating" and **reconnects to the other instance** (it knows both addresses) when `positions_as_of` (the newest heartbeat) or `alerts_as_of` is **over 4 s old**, or nothing arrives for 4 s.
-
-<details>
-<summary>Edge cases: backlogs, unknown aircraft, landings, restarts</summary>
-
-- **Backlog after a network stall:** ground stations send **only each aircraft's latest report**, so old ones don't delay new ones.
-- **No flight plan:** the aircraft is **still tracked and checked**, since live positions are keyed by `aircraft_id`, not by flight.
-- **Landing:** an aircraft that goes silent at runway height at an airport is **removed without a `lost` mark**.
-- **Instance restart:** it **replays the last 10 min** of Kafka before accepting screens, so `lost` aircraft are still there.
-
-</details>
+1. **Update:** both Airspace Service instances read **all** reports and keep **the newest per aircraft**, by `report_time`.
+2. **Push:** a screen connects to either one and gets **a full snapshot, then changes** every 250 ms.
+3. **Estimate:** after 3 missed intervals, the position is **estimated from the last course**. After 60 s, the aircraft is marked `lost` but **stays on screen** for 10 min.
+4. **Warn:** if positions or alerts are **over 4 s old**, or nothing arrives for 4 s, the screen shows a warning and **reconnects to the other instance**.
 
 **FR3 Detect separation violations** (decision 1)
-1. **Align:** every second, each Airspace Service instance moves all `active` and `estimated` aircraft to **the same instant**, using speed, heading, and the climb rate over the last ~10 s.
-2. **Solve:** for **every pair**, it calculates when they are too close horizontally and when vertically. **If the two periods overlap** within 120 s, that's a conflict: `current` if it's happening now, otherwise `predicted`.
-3. **Alert:** the next push carries it to **every screen**. `alerts_as_of` is the age of the positions used in **the last completed check**, so a stuck check shows up too.
-4. **Save:** the alert is written to `conflict_alerts` **in the background**, so a database problem never delays it.
+1. **Align:** every second, each instance moves all aircraft that aren't `lost` to **the same instant**, using speed, heading and recent climb rate.
+2. **Solve:** for **every pair**, it calculates when they will be too close horizontally and when vertically. **If the two periods overlap** within 120 s, that's a conflict.
+3. **Alert:** the next push carries it to **every screen**. It's saved to `conflict_alerts` **in the background**.
 
 <details>
-<summary>Edge cases: flicker, saving once, zone data</summary>
+<summary>Edge cases: backlogs, restarts, flicker, saving once, zone data</summary>
 
-- **Flicker:** an alert appears on the **first** check that finds it and clears after **3 checks in a row** without it.
-- **Saving once:** both instances find the same conflict, but **only the one holding a Postgres lock saves it**. If it fails, the other takes the lock and saves the alerts that are active then.
-- **Zones** are kept in memory and refreshed every 10 s. An instance that starts while Postgres is down uses **5 NM everywhere**, the safer value.
+- **Backlog after a network stall:** ground stations send **only each aircraft's latest report**.
+- **Restart:** an instance **replays the last 10 min** of Kafka before accepting screens, so `lost` aircraft are still there.
+- **Flicker:** an alert appears on the first check that finds it and clears after **3 checks in a row** without it.
+- **Saving once:** both instances find the same conflict, but **only the one holding a Postgres lock** saves it.
+- **Zones** are cached in memory. If Postgres is down at startup, an instance uses **5 NM everywhere**, the safer value.
 
 </details>
 
 **FR4 Look up a flight**
-1. **Store:** the History Writer copies reports from Kafka to `track_points` in **one batch per second**; a repeated report has the same key and is skipped.
-2. **Details:** the Flight Service returns the aircraft's last position and the flight plan that matches its flight number and time.
-3. **Track:** it reads `track_points` by aircraft and time.
+1. **Store:** every second, the History Writer copies new reports from Kafka to `track_points`, **skipping repeats**.
+2. **Read:** the Flight Service gets the track by aircraft and time, and the flight plan by flight number and departure time.
 
 ## 9. Deep Dive
 
