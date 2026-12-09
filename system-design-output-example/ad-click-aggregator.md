@@ -11,17 +11,17 @@
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Redirect (FR1): CP.** If Kafka can't replicate the click, the user gets an error page instead of a redirect, because a click we can't record can't be billed. **Metrics (FR2): AP, eventual.** Recent counts are *provisional* until a daily recount makes them *final*; billing reads only final counts. |
+| **Consistency vs. availability** | **Redirect (FR1): CP.** If Kafka can't replicate the click, the user gets an error page instead of a redirect, because a click we didn't record can't be billed. **Metrics (FR2): AP, eventual.** Recent counts are *provisional* until a daily recount makes them *final*; billing reads only final counts. |
 | **Performance** | Redirect p99 **< 100 ms** (server side). A click shows in metrics within **2 min** (p99). Query p95 **< 1 s**. Final counts by **02:00 UTC** the next day. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Fault tolerance** | **No click counted twice or without a redirect**, despite crashes and retries; < 0.01% of redirected clicks go uncounted. |
-| **Correctness** | **Final counts match the raw log's confirmed clicks exactly**; provisional counts are within 0.1%. |
+| **Fault tolerance** | **No redirected click lost or counted twice**, despite crashes and retries. |
+| **Correctness** | **Final counts match the raw log exactly**; provisional counts are within 0.1%. |
 | **Availability** | Redirect **99.95%**, metrics query **99.9%**. |
 
-**Not prioritized:** durability (covered under fault tolerance), audit (the raw log already settles billing disputes), security (standard: signed click tokens, advertisers see only their own ads), fairness (per-advertiser rate limits are enough), low cost (the largest store, the raw log, is only ~75 TB/year in S3).
+**Not prioritized:** durability (covered under fault tolerance), audit (the raw log already settles billing disputes), security (standard: signed click tokens, advertisers see only their own ads), fairness (per-advertiser rate limits are enough), low cost (the largest store, the raw log, is only ~55 TB/year in S3).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
@@ -32,7 +32,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | 2 | Billing needs exact counts, but a stream can have bugs and miss very late clicks. | **Recount each day from the raw log** with separate code, and **replace the stream's counts**. | Trust the stream alone: a bug stays in the bill. Recount hourly: each run must reread 24 h of IDs to dedup, ~24× the ID reads. | Counting logic written twice; counts are final only the next day |
 | 3 | After a crash, the stream replays clicks and writes the same minute again. | Write each minute's **full total as an upsert**, never an increment. | Increments: a replay counts twice. A two-phase-commit sink: results wait for the next checkpoint, which delays metrics. | Hourly and daily tables can't be summed from inserts as they arrive, so the daily recount builds them |
 | 4 | One ad can draw **50k clicks/s**. | **Partition by impression, not by ad**, then count in **two stages**: 16 partial counts per ad, then their sum. | Partition by ad: one partition and one worker take the whole flood. Split only hot ads: needs an always-current hot-ad list and misses sudden spikes. | An extra counting stage; the Kafka partition count must be fixed up front |
-| 5 | Recording a click and redirecting the user can't be one atomic step, and advertisers must **never pay for a click that wasn't redirected**. | Write an **attempt before** the redirect and a **confirmation after** it; **count only confirmations**. | Only a write before: a late ack or a crash counts a click that got no redirect. Only a write after: in a Kafka outage, users are redirected but nothing is counted. | Two events per click; an error page if Kafka is down; a crash right after a redirect leaves that click uncounted |
+| 5 | A click lost after the redirect can never be recovered. | **Redirect only after Kafka confirms the click.** | Redirect first, write in the background: a crash loses clicks. Fall back to a local log: every Click Service instance would need a disk, a forwarder, and draining before scale-in. | If Kafka is down, users get an error page |
 | 6 | Queries over months or years must return in < 1 s. | **Pre-aggregated minute, hour and day tables in UTC**, with timezones applied at query time. | Aggregate raw clicks per query: ~2B rows per day of range. Tables per timezone: one copy for each timezone in use. | Timezones at a 30- or 45-minute offset get hours and days only for the last 90 days |
 
 ## 4. Constraints
@@ -48,7 +48,7 @@ Assumed numbers, with expected growth already included.
 
 ## 5. API
 - **FR1** `GET /click-redirect?token=<signed {impression_id, ad_id, target_url, issued_at}> -> 302 Location: target_url`
-  - **503 if Kafka doesn't ack the attempt within 1 s**: no redirect, so **not counted** (decision 5). The **retry reuses the token**, so it can't count twice (decision 1).
+  - **503 if Kafka doesn't confirm within 1 s** (decision 5). The **retry reuses the token**, so it can't count twice (decision 1).
 - **FR2** `GET /ads/{ad_id}/metrics?from&to&granularity=1m|1h|1d&timezone=America/New_York&cursor -> {buckets:[{bucket_start, clicks, final // recounted from the raw log}], next_cursor, stale // from cache because ClickHouse failed}`
 
 <details>
@@ -66,7 +66,7 @@ Assumed numbers, with expected growth already included.
 | Store / table | Fields |
 |---|---|
 | Postgres `ads` | ad_id (PK), advertiser_id (index), campaign_id, target_url, status |
-| Kafka `clicks` | impression_id (partition key), event_type (`attempted` or `redirected`), ad_id, received_at (server time of the request, UTC; the same in both events), ip and user_agent (`attempted` only) |
+| Kafka `clicks` | impression_id (partition key), ad_id, received_at (server time, UTC), ip, user_agent |
 | S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset. Parquet (a columnar format), because the recount reads only a few columns; one folder per hour of `received_at` (`date=2026-12-04/hour=13/`) |
 | ClickHouse `ad_clicks_1m` | ad_id + minute_ts (sort key; UTC), clicks, version (time written; for the same key, the highest wins). Partitioned by day, so the recount can swap a whole day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id + hour_ts / day_ts (sort key; UTC), clicks |
@@ -75,10 +75,10 @@ Assumed numbers, with expected growth already included.
 ## 7. High-Level Architecture
 ```mermaid
 flowchart LR
-  U[User] --> CS[Click Service<br/>verify token, log attempt,<br/>redirect, log confirmation]
+  U[User] --> CS[Click Service<br/>verify token, log click, redirect]
   CS -->|302 to advertiser site| U
   CS --> K[(Kafka clicks<br/>7-day click log)]
-  K --> F[Flink<br/>dedup confirmations,<br/>count per ad per minute]
+  K --> F[Flink<br/>dedup, count per ad per minute]
   F -->|provisional counts| CH[(ClickHouse<br/>minute / hour / day counts)]
   K --> KC[Kafka Connect<br/>batch clicks into Parquet files]
   KC --> S3[(S3<br/>raw click log)]
@@ -95,21 +95,18 @@ flowchart LR
 
 **FR1 Click and redirect** (`GET /click-redirect?token=…`)
 1. **Verify:** the Click Service checks the token's signature and 24-h expiry. The token carries `target_url`, so there is **no database lookup**.
-2. **Log the attempt:** it writes an `attempted` event to Kafka and waits until it is **replicated across zones**, ~20 ms at p99.9.
-3. **Redirect:** on Kafka's ack, it returns `302` to `target_url`.
-4. **Confirm:** **only after the 302 is sent**, it writes a `redirected` event in the background, retrying until Kafka acks. **Only this event is counted** (decision 5).
+2. **Log:** it writes the click to Kafka and waits until the write is **replicated across zones**, ~20 ms at p99.9.
+3. **Redirect:** **only after Kafka's ack** does it return `302` to `target_url` (decision 5).
 
 <details>
-<summary>Edge cases: no ack, crashes, what "redirected" means</summary>
+<summary>Edge case: no ack in time</summary>
 
-- **No ack within 1 s** (503 with a retry button), **or a crash before the 302:** the attempt may be in Kafka, but with no confirmation it is **not counted**.
-- **Crash after the 302, before the confirmation is stored:** redirected but **not counted**, usually one instance's last ~20 ms of clicks. A planned shutdown sends its confirmations first.
-- **"Redirected" means the 302 was sent.** The server **can't see whether the advertiser's page loaded**.
+- **No ack within 1 s** (usually a broker failover): the 503 page has a retry button. If the first write also succeeded, **Flink drops the copy**.
 
 </details>
 
 **Stream counting** (Kafka → provisional counts for FR2)
-1. **Dedup:** Flink drops `attempted` events and keeps the **first confirmation per impression for 24 h**, the token's lifetime (decision 1). An impression's events share one Kafka partition, so "first" always means the **lowest offset**.
+1. **Dedup:** Flink keeps the **first click per impression for 24 h**, the token's lifetime (decision 1). An impression's clicks share one Kafka partition, so "first" always means the **lowest offset**.
 2. **Count:** it counts each ad's clicks per minute of `received_at` in 16 partial counts, split by a hash of `impression_id`, then **sums them per ad** (decision 4).
 3. **Write:** 30 s after a minute ends, its **full total is upserted** by (ad_id, minute) (decision 3). Rows are batched: one INSERT every 5 s or 50k rows.
 
@@ -124,8 +121,8 @@ flowchart LR
 </details>
 
 **Daily reconciliation** (Kafka → S3 → final counts; decision 2)
-1. **Store:** all day, Kafka Connect uploads each partition's events, attempts included, to S3 as a file every 5 min or 800k events. It **commits its Kafka offset only after the upload**.
-2. **Recount:** at 00:30 UTC, once day D is fully in S3, a SQL job recounts it by Flink's rule, the **lowest-offset confirmation per impression**. It skips impressions already confirmed on D−1.
+1. **Store:** all day, Kafka Connect uploads each partition's clicks to S3 as a file every 5 min or 400k clicks. It **commits its Kafka offset only after the upload**.
+2. **Recount:** at 00:30 UTC, once day D is fully in S3, a SQL job recounts it with the **same rule as Flink: lowest offset per impression**. It skips impressions already clicked on D−1.
 3. **Compare:** it alerts if the day's total differs from the stream's by **more than 0.1%**, a sign of a stream bug.
 4. **Swap:** the recount, built in a staging table, **replaces day D's minute counts in one step**, so no query sees a half-corrected day.
 5. **Finalize:** it builds D's hourly and daily rows from the minute rows, then records D in `reconciled_days`, which **marks D final**.
@@ -161,25 +158,24 @@ Section 3 settles where dedup happens, the daily recount, how results are writte
 <details>
 <summary>Kafka, Flink, ClickHouse, S3, Kafka Connect, reconciliation engine, Redis, Postgres</summary>
 
-- **Click log: Kafka**, not SQS or Kinesis. SQS can't replay, and Flink and the S3 writer must each read every click. Kinesis would need 200+ shards at peak (1,000 records/s each).
+- **Click log: Kafka**, not SQS or Kinesis. SQS can't replay, and Flink and the S3 writer must each read every click. Kinesis would need 100+ shards at peak (1,000 records/s each).
 - **Stream processor: Flink**, not Kafka Streams, which rebuilds lost state by replaying a changelog topic: slow at ~100 GB.
 - **Aggregates: ClickHouse**, not Cassandra or Druid/Pinot. Cassandra has no general group-by for timezone sums. Druid and Pinot fit the queries, but ClickHouse can also run reconciliation.
 - **Raw log: S3**, not ClickHouse or Cassandra. Far cheaper than replicated SSDs, and the source of truth must not share ClickHouse's failures.
 - **S3 writer: Kafka Connect**, not Flink. The raw log must not depend on the job it checks.
 - **Reconciliation engine: ClickHouse reading S3**, not Spark. A run reads well under 1 TB, so Spark would add a system for no gain.
 - **Query cache: Redis**, not ClickHouse's own cache, which is gone when ClickHouse is down, exactly when the stale fallback needs it.
-- **Ad metadata: Postgres**, not NoSQL: small and relational.
+- **Ad metadata: Postgres**, not NoSQL. Small and relational.
 
 </details>
 
-### Fault tolerance (no click counted twice or without a redirect)
-The biggest risk is a confirmation that never reaches S3: the daily recount repairs any other mistake. Decisions 1, 3 and 5 settle duplicate clicks, rewritten minutes and clicks that got no redirect.
+### Fault tolerance (no click lost or counted twice)
+The biggest risk is a click that never reaches S3: the daily recount repairs any other mistake. Decisions 1, 3 and 5 settle duplicate clicks, rewritten minutes and a missing Kafka ack.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **The S3 writer crashes or falls behind.** | It **re-reads from its last committed offset**; the recount drops clicks stored twice. **Page when it is > 15 min behind**: Kafka keeps clicks for 7 days, which is the time left to fix it. | Exactly-once files: the recount already removes duplicates. |
-| **Redirected clicks go uncounted** because confirmations are lost. | Reconciliation counts **attempts with no confirmation**, an upper bound on the loss, and alerts above 0.1%. | Count unconfirmed attempts too: bills clicks that got no redirect. |
-| **Flink crashes.** | Dedup state and Kafka offsets **restore from the same checkpoint**, so replayed clicks are deduplicated the same way. | Restart from the latest offset: skips clicks. |
+| **The S3 writer crashes or falls behind.** | It **re-reads from its last committed offset**; the recount drops clicks stored twice. **Page when it is > 15 min behind**: Kafka keeps clicks for 7 days, which is the time left to fix it. | Exactly-once files: extra rules to prevent duplicates the recount already removes. |
+| **Flink crashes.** | Dedup state and Kafka offsets **restore from the same checkpoint**, so replayed clicks are deduplicated the same way. | Restart from the latest offset with empty state: skips clicks and forgets which impressions were counted. |
 | **A ClickHouse write fails.** | Retry with backoff; after 5 failures, **restart from the checkpoint**. Page when Flink is > 10 min behind. | Skip the minute: provisional counts stay wrong until the next day. |
 | **Reconciliation fails or runs late.** | The day **stays provisional, so it isn't billed**. Page if it isn't final by 02:00 UTC. | Finalize the stream's counts on time: bills could include a stream bug. |
 
@@ -192,29 +188,29 @@ The biggest risk is the stream and the recount applying different rules, so coun
 |---|---|---|
 | **They keep different clicks** of one impression, so it lands in different minutes. | Both keep the **lowest offset**. | Earliest `received_at`: Flink would have to hold each impression's clicks before counting. |
 | **An impression is clicked on two days**, e.g. 23:59 and 00:01. | The recount of day D **also reads D−1's impression IDs**. | Recount each day alone: the 00:01 click would count again. |
-| **Which minute a click belongs to.** | **The Click Service's clock**, synced by NTP. | The client's clock: it can be wrong or tampered with. |
+| **Which minute a click belongs to.** | **The Click Service's clock**, synced by NTP. | The client's timestamp: a wrong or tampered clock moves clicks to other minutes. |
 
 ### Availability (redirect 99.95%, query 99.9%)
-- **Redirects are only as available as Kafka**, the biggest risk here and the cost of decision 5. Each attempt is on at least 2 of 3 zones before the ack, so **one zone can fail without stopping writes**. A broker crash causes errors on its partitions for ~10 s until new leaders take over. Page when 503s exceed 1% for 1 min.
+- **Redirects are only as available as Kafka**, the biggest risk here and the cost of decision 5. Each click is on at least 2 of 3 zones before the ack, so **one zone can fail without stopping writes**. A broker crash causes errors on its partitions for ~10 s until new leaders take over. Page when 503s exceed 1% for 1 min.
 - **Queries turn stale before they fail**: a ClickHouse outage shows recent dashboards up to 1 h old. A query nobody ran in the last hour gets a 503.
 
 ### Performance
-The redirect needs no optimization: its only wait is Kafka's ack of the attempt. The other two do:
+The redirect needs no optimization: its only wait is Kafka's ack. The other two do:
 - **Freshness (2 min): write each minute as soon as it closes**, instead of waiting for Flink's next checkpoint. Decision 3 makes this safe.
 - **Query (p95 < 1 s): read pre-aggregated rows** (decision 6), at most ~130k per query (90 days of minutes) instead of billions of raw clicks.
 
 ### Scalability (100k clicks/s, 10k queries/s)
-The biggest risk, a hot ad, is settled by decision 4: at 50k clicks/s, each of its 16 partial counts takes ~3k/s, and ClickHouse still gets one row per minute. Reads have no hot key, since only an ad's owner queries it. Stateless services scale out, Kafka takes only ~40 MB/s (two events per click), and minute rows add ~2.5 GB/day.
+The biggest risk, a hot ad, is settled by decision 4: at 50k clicks/s, each of its 16 partial counts takes ~3k/s, and ClickHouse still gets one row per minute. Reads have no hot key, since only an ad's owner queries it. Stateless services scale out, Kafka takes only 30 MB/s, and minute rows add ~2.5 GB/day.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Adding Kafka partitions later** sends an impression's clicks to two partitions, whose offsets can't be compared, so the stream and the recount may disagree. | **64 partitions from the start**, sized for peak (~0.6 MB/s each). | Start small and add later: causes this. |
+| **Adding Kafka partitions later** sends an impression's clicks to two partitions, whose offsets can't be compared, so the stream and the recount may keep different clicks. | **64 partitions from the start**, sized for peak (~0.5 MB/s each). | Start small and add as traffic grows: causes exactly this. |
 | **Dedup state** is ~100 GB (2B IDs × ~50 B). | **On local SSD (RocksDB)**, split by `impression_id` across 64 subtasks. | In memory on the JVM heap: long garbage-collection pauses. |
-| **ClickHouse inserts:** it handles ~1 large INSERT/s well, but Flink produces **~30k rows/s**. | **4 writers, each batching for 5 s**: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would decide freshness. |
+| **ClickHouse inserts:** it handles ~1 large INSERT/s well, but Flink produces **~30k rows/s**. | **4 writers, each batching for 5 s**: ~1 INSERT/s. | ClickHouse's `async_insert`: the server would decide when rows are written, and so freshness. |
 | **Query load when Redis is cold or down:** up to 10k queries/s reach ClickHouse. | Read replicas serve normal misses. The Query Service **caps concurrent ClickHouse queries**; the excess gets 503 until the cache refills. | Replicas for the full 10k/s: mostly idle. |
-| **Reconciliation shares ClickHouse with dashboards:** each run reads ~270 GB and dedups 2B IDs. | **Capped threads and memory**, with dedup state spilling to disk. It needs ~30 min of the 90 available. | A separate cluster: idle 23 h a day. |
-| **Raw log files:** one S3 write per click would cost **~$10,000/day**. | **Batched files**: at most ~900/hour, with ≤ ~20 GB of buffers across the writers. | The Click Service writing batches to S3: a crash loses the buffered clicks. |
-| **Backlog after a Flink outage.** | **Sized for 3× peak**, so a 10-min outage clears in ~5 min. | Autoscale on lag: rescaling restarts the job. |
+| **Reconciliation shares ClickHouse with dashboards:** each run reads ~180 GB and dedups 2B IDs. | **Capped threads and memory**, with dedup state spilling to disk. It needs ~30 min of the 90 available. | A separate cluster: idle 23 h a day. |
+| **Raw log files:** one S3 write per click would cost **~$10,000/day**. | **Batched files**: at most ~900/hour, with ≤ 15 GB of buffers across the writers. | The Click Service writing batches to S3: a crash loses the buffered clicks. |
+| **Backlog after a Flink outage.** | **Sized for 3× peak**, so a 10-min outage clears in ~5 min. | Autoscale on lag: rescaling restarts the job just as the backlog builds. |
 
 ## Interview Q&A
 Deep-dive questions on this design, with key points in bold. Numbers are at the section 4 peak: **100k clicks/s, ~2B clicks/day**.
@@ -233,8 +229,8 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 ### 2. How would you implement idempotent click tracking? (Users are logged in.)
 
 - **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. **Since users are logged in, add user_id to the token** and count a click only if it matches the session's user, so a shared link or a replayed token isn't counted. The session cookie is signed and **verified locally**, so the redirect gains no dependency, and a mismatch is still redirected, just not counted. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
-- **Click Service: two events per click.** An `attempted` event before the 302, and a `redirected` event after it. **Only `redirected` is counted**, so a timeout or crash can't count a click that got no redirect. The producer is idempotent, so its retries don't write an event twice.
-- **Flink:** filter to `redirected`, `keyBy(impression_id)`, **keep the first**, state with a **24 h TTL = the token's lifetime** (expired tokens aren't counted). The first is the **lowest offset**, and reconciliation uses the same rule.
+- **Producer:** idempotent, so a retry doesn't write the click twice.
+- **Flink:** `keyBy(impression_id)`, **keep the first click**, state with a **24 h TTL = the token's lifetime** (expired tokens aren't counted). The first click is the **lowest offset**, and reconciliation uses the same rule.
 - **Lookup:** RocksDB with its **in-memory block cache**: hot keys from memory, the rest from local SSD. **Microseconds, no network hop.**
 - **Sink:** each window writes its **full total, upserted by (ad_id, minute)** → idempotent.
 - **Not chosen: Redis `SETNX` at the Click Service.** Marking an impression seen and producing to Kafka **can't be one atomic step**: a crash between them loses or doubles a click. It also puts Redis on the redirect path, and async replication drops recent keys on failover.
@@ -244,7 +240,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 - **Flink restores the dedup state and the Kafka offsets from the same checkpoint**, so they are consistent. Clicks after the checkpoint are replayed and **deduplicated again with the same result**, because an impression's clicks arrive in offset order within one partition.
 - **The at-least-once gap is outside Flink:** window results already written to ClickHouse after the last checkpoint are **written again on replay**. That would double count with increments. We write the **full total, upserted by (ad_id, minute)**, so a rewrite overwrites the same row with the same value.
 - **Not chosen: a two-phase-commit sink.** Exactly-once end to end, but every result waits for the next checkpoint, adding a checkpoint interval to freshness.
-- **Real cost = recovery time.** State ≈ **2B IDs × ~50 B ≈ 100 GB**, split across **16 TaskManagers** (64 subtasks, one per Kafka partition, at 4 slots each; ~600k events/s at 3× peak, half of them attempts dropped on read, fits 64 cores) → ~6 GB each → **5–20 s to download** at 0.3–1.2 GB/s per machine. With rescheduling and catch-up, **~1–2 min** of stalled provisional counts.
+- **Real cost = recovery time.** State ≈ **2B IDs × ~50 B ≈ 100 GB**, split across **16 TaskManagers** (64 subtasks, one per Kafka partition, at 4 slots each; ~300k events/s at 3× peak fits 64 cores) → ~6 GB each → **5–20 s to download** at 0.3–1.2 GB/s per machine. With rescheduling and catch-up, **~1–2 min** of stalled provisional counts.
 - **Speed it up:** **local recovery** (reuse the copy on local disk), more `state.backend.rocksdb.checkpoint.transfer.thread.num` (it's per subtask; the limit is the NIC), warm standby TaskManagers.
 - **Backstop:** daily reconciliation from S3.
 
