@@ -55,7 +55,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **FR2** `GET /files/{file_id}/content?version` (optional `Range: bytes=start-end`) `-> 200 file bytes | 206 the range`: for browsers, which can't assemble chunks. Range lets a video player seek and an interrupted download resume.
 - **FR3** `GET /changes?cursor -> {entries:[{seq // the file's last_seq, file_id, path // a move finds the old path by file_id, deleted, version, device_id // that made the change}], cursor, has_more}`: each entry is a file's current state, for files changed after the cursor in `seq` order, so a file changed many times appears once; up to 1,000 entries. `cursor=0` lists every file, for a new device. 410 only if cleanup purged a tombstone after the cursor (deleted files are kept 30 days), not merely because the cursor is old. Entries carry no chunk lists (a 50 GB file's is ~50k hashes): the client pages them from FR2's `/versions/{version}/chunks`.
 - **FR3** `GET /changes/notifications -> text/event-stream` of `{changed: true}`: a nudge to call `GET /changes`, carrying no changes itself (the push channel is lossy; `/changes` is the source of truth). Served by the Notification Service.
-- A cursor, not page numbers, for `/changes` (a version's chunk list is the exception: it never changes): files change during paging, and a cursor (the last `seq` returned) seeks in the `(user_id, last_seq)` index; a file changed mid-paging moves to a higher `seq` and shows up again, never skipped. Signed bearer token on every call; the gateway gets `shard_id` from the User Service; another user's `file_id` gets 404.
+- A cursor, not page numbers, for `/changes` (a version's chunk list is the exception: it never changes): files change during paging, and a cursor (the last `seq` returned) seeks in the `(user_id, last_seq)` index; a file changed mid-paging moves to a higher `seq` and shows up again, never skipped. Signed bearer token on every call; the Metadata Service calls the User Service for `shard_id`; another user's `file_id` gets 404.
 
 ## 5. Database Schema
 | Store / table | Fields |
@@ -69,9 +69,9 @@ A file hosting service: users store files in the cloud and have them synced acro
 ## 6. High-Level Architecture
 ```mermaid
 flowchart LR
-  D[Client<br/>file watcher, content-defined chunker,<br/>local chunk index] --> GW[API Gateway<br/>auth, rate limit,<br/>shard from User Service]
+  D[Client<br/>file watcher, content-defined chunker,<br/>local chunk index] --> GW[API Gateway<br/>auth, rate limit]
   GW --> MS[Metadata Service<br/>upload-urls, put file,<br/>changes]
-  GW -.-> US[User Service<br/>identity, shard_id]
+  MS -.-> US[User Service<br/>identity, shard_id]
   MS --> PG[(Sharded Postgres<br/>files, versions,<br/>chunks)]
   D -->|presigned PUT| S3[(S3 chunks)]
   S3 -.->|PUT events via SQS<br/>set uploaded_at| MS
@@ -89,7 +89,7 @@ flowchart LR
 ## 7. How Each Functional Requirement Works
 **FR1 Upload** (`POST /chunks/upload-urls`, `PUT` chunks, `PUT /files/{path}`)
 1. The client splits the file with **content-defined chunking** (a rolling hash cuts where the fingerprint matches a mask): average ~1 MB, min 256 KB, max 8 MB. Each chunk is hashed with SHA-256. An insert or edit only changes nearby chunks; later bytes keep the same hashes, so devices already holding them skip the transfer.
-2. `POST /chunks/upload-urls`: the Metadata Service routes by the `shard_id` the gateway got from the User Service and inserts a `user_chunks` row (`refcount = 0`, `zero_since` = now) for each hash it hasn't seen; rows already there with `refcount = 0` get `zero_since` reset to now, so a client that keeps resuming keeps its chunks out of cleanup. A chunk is **missing** unless the user already references it (`refcount > 0`) or its `uploaded_at` is set (an interrupted upload). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes. An S3 event notification (via SQS) on each PUT sets that chunk's `uploaded_at`, so this call reads the database instead of HEADing S3: for a 50 GB file, ~50k HEADs saved on every resume.
+2. `POST /chunks/upload-urls`: the Metadata Service calls the User Service for the user's `shard_id`, routes to that shard, and inserts a `user_chunks` row (`refcount = 0`, `zero_since` = now) for each hash it hasn't seen; rows already there with `refcount = 0` get `zero_since` reset to now, so a client that keeps resuming keeps its chunks out of cleanup. A chunk is **missing** unless the user already references it (`refcount > 0`) or its `uploaded_at` is set (an interrupted upload). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes. An S3 event notification (via SQS) on each PUT sets that chunk's `uploaded_at`, so this call reads the database instead of HEADing S3: for a 50 GB file, ~50k HEADs saved on every resume.
 3. The client PUTs up to 4 chunks at a time straight to S3, retrying a failed chunk with backoff. After a crash or network loss it calls `POST /chunks/upload-urls` again and sends only what's still missing.
 4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock; a chunk with `refcount = 0` needs `uploaded_at` set, and only one still null (its S3 event not yet arrived, usually the last few) is HEADed in S3 (gone → 400 `missing_chunks`); insert the `file_versions` row, with `chunk_offsets` summed from the chunks' `user_chunks.size`; set `latest_version`; add 1 to each distinct chunk's `refcount`; take `seq` by incrementing `change_counters.next_seq` and set the file's `last_seq` and `last_device_id`. The commit is acknowledged once the synchronous replica has it; then the Metadata Service publishes "changed" to Redis (FR3).
 
