@@ -17,7 +17,7 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 - **State each fact once** and refer back to it.
 - **Give the conclusion, not the working:** one line per bottleneck or tradeoff, with the number that decides it and its basis in a few words ("~90 GB: 1.8B IDs × 50 B"). Drop config parameter names, arithmetic steps and rare edge cases unless a decision depends on them.
 - **Say the effect before the internals:** "one user's commits run one at a time, since each takes a number from the same row", not "commits queue on the `next_seq` lock".
-- **Explain mechanisms that aren't obvious** (how events are batched, what happens on a cache miss), and skip standard practice (a stateless service behind a load balancer, a managed multi-AZ database).
+- **Explain mechanisms that aren't obvious** (how events are batched, what happens on a cache miss), and skip standard practice (a stateless service behind a load balancer, a managed multi-AZ database). This is about text: the section 7 diagram still shows the gateway and load balancer by default.
 
 **Make the important parts stand out.** A reviewer or interviewer should find what to judge without digging:
 - **Main path in view, minor detail folded.** Keep visible what the design stands or falls on: the key decisions, the normal flow, the biggest risks. Put the rest right below the part it belongs to, in a `<details>` block whose `<summary>` names what's inside (`Edge cases: late events, abandoned uploads`); leave a blank line after `</summary>` and before `</details>` so the Markdown renders. Fold edge cases, secondary endpoints, paging and expiry rules, and routine tech choices. Never fold something a key decision depends on, and cut detail nobody would ask about instead of folding it. Inside the block, start each bullet with a bold label for its case (**Late S3 event:**) and bold the outcome or rule to check (**409**, **last wins**), so a reviewer who opens it can scan for what needs review.
@@ -71,8 +71,9 @@ One line per endpoint, mapped to its FR, as `METHOD /path?params -> response`: g
 One table with a row per persistent store and entity (not tokens in a URL or in-memory state), named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Add a storage setting (format, partitioning, TTL) only when a design decision depends on it (e.g. Parquet, because reconciliation scans columns); leave out partition counts, replication factors and the like.
 
 ## 7. High-Level Architecture
-A Mermaid `flowchart` showing the client, gateways, services, queues, caches, stores and the external systems a main flow goes through. A reader should see the names first:
+A Mermaid `flowchart` showing the client, the API gateway and load balancer, services, queues, caches, stores and the external systems a main flow goes through. A reader should see the names first:
 - **Each node is a bold name, then its role in 2–5 words on the next line:** `AS["<b>Airspace Service</b><br/>live positions, conflict checks"]`. Leave out instance counts, protocols, intervals and mechanisms; other sections have them. Use the same names in the text.
+- **By default, put an `API Gateway & LB` node between the client and our services**, even in a small system: `GW["<b>API Gateway & LB</b><br/>auth, routing, load balancing"]`. Client traffic can skip it when there's a reason, such as a CDN download, a presigned S3 upload or WebRTC media. Decide server-to-server calls case by case: a partner calling our public API goes through it, while another team's backend on the same private network can call the service directly. Section 8 steps name it only where it does something the design relies on.
 - **Color by kind** with `classDef` (client, our services, stores, external systems), with a one-line legend below. Call the client `Client`, and write "external" on systems other teams own.
 - **Label an arrow** only if what it carries isn't obvious. Use `flowchart TB` if left to right would be more than about 5 nodes wide, since GitHub shrinks wide diagrams until the text is hard to read.
 
@@ -100,7 +101,8 @@ First a **Component tech choices** subsection with the routine choices only, fol
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
 1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met, leave it out.
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
-3. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
-4. **Clarity:** a newcomer could follow every name and step.
-5. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
-6. **Length:** aim for under ~3,000 words, tables, diagrams and folded blocks included. If it's over, cut working, repeats and standard practice. If it's still over, leave it: go past 3,000 rather than cut a key decision, a main flow or a major risk.
+3. **Entry point:** if an arrow in the diagram goes straight from the client to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
+4. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
+5. **Clarity:** a newcomer could follow every name and step.
+6. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
+7. **Length:** aim for under ~3,000 words, tables, diagrams and folded blocks included. If it's over, cut working, repeats and standard practice. If it's still over, leave it: go past 3,000 rather than cut a key decision, a main flow or a major risk.
