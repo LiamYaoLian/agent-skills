@@ -81,7 +81,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 
 ## Before you finish
 Reread the doc as a reviewer and fix what fails:
-1. **Simplicity:** try removing each service, store, copy and mechanism, and merging services that always work together. If the requirements are still met at the section 4 numbers, leave it out.
+1. **Simplicity:** try removing each service, store, copy and mechanism, and merging services that do the same job. If the requirements are still met at the section 4 numbers, leave it out. Don't merge queue consumers that do different jobs (live display, conflict checks, storage), even at low traffic: kept separate, each reads at its own pace, and one that is slow or crashes doesn't stop the others.
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs; if something essential is missing, unfold it, and if something trivial is in the way, fold or cut it.
 3. **Bottlenecks:** for each component that could break at the section 4 peak or data size (including sinks and batch jobs), the number that limits it there (requests/s, memory, file count, hot key) and why it holds. Components that simply scale out get one line, not a number.
 4. **Clarity:** each step says how it happens, not just what (e.g. how events are batched, by time or count in words rather than config keys; what happens on a cache miss), and a newcomer could follow every name. Say the effect before the internals ("one user's commits run one at a time, since each takes a number from the same row", not "commits queue on the `next_seq` lock").
