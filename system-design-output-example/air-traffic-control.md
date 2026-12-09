@@ -117,22 +117,22 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 
 ## 8. How Each Functional Requirement Works
 **FR1 Report positions** (decision 2)
-1. The Ingest Service validates reports and publishes them to Kafka, **partitioned by `aircraft_id`** to preserve per-aircraft order.
-2. The Position Updater consumes them and `GEOADD`s each position to Redis.
-3. The History Writer, **a separate consumer**, writes them to `track_points`.
+1. The **Ingest Service validates** reports and **publishes** them to **Kafka**, partitioned by `aircraft_id` to preserve per-aircraft order.
+2. The **Position Updater consumes** them and **writes** each position to **Redis** with `GEOADD`.
+3. The **History Writer**, a separate consumer, **saves** them to **Postgres** `track_points`.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
-1. The client connects to the Display Service, which sends **a full snapshot** from Redis.
-2. The Display Service reads Redis every 250 ms and pushes what changed.
-3. If the data is **over 4 s old**, the client shows a warning and reconnects.
+1. The **Client connects** to the **Display Service**, which **sends a full snapshot** from **Redis**.
+2. The **Display Service reads Redis** every 250 ms and **pushes** what changed.
+3. If the data is over 4 s old, the **Client shows a warning** and **reconnects**.
 
 **FR3 Detect separation violations** (decision 1)
-1. Every second, the Conflict Detector `GEOSEARCH`es Redis for the aircraft near each one, compares their altitudes, and writes the violations back to Redis.
-2. The Display Service picks them up in its next Redis read and pushes alerts to all clients.
-3. The Conflict Detector also saves them to Postgres `conflict_alerts`, **in the background**, so a slow database never delays an alert.
+1. Every second, the **Conflict Detector searches Redis** for the aircraft near each one with `GEOSEARCH`, **compares** their altitudes, and **writes** the violations back to Redis.
+2. The **Display Service picks them up** in its next Redis read and **pushes** alerts to every **Client**.
+3. The **Conflict Detector** also **saves** them to **Postgres** `conflict_alerts`, in the background, so a slow database never delays an alert.
 
 **FR4 Look up a flight**
-1. The Flight Service reads the track from `track_points` and the flight plan from `flight_plans`.
+1. The **Flight Service reads** the track and the flight plan from **Postgres** `track_points` and `flight_plans`.
 
 <details>
 <summary>Edge cases: late reports, missing reports, flicker, duplicate alerts, lost Redis data</summary>
