@@ -65,12 +65,12 @@ The rest of the doc supports these. Folded blocks hold edge cases and routine ch
 <details>
 <summary>Delete, move, batch, and paging rules</summary>
 
-- `DELETE /files/{file_id}?base_version -> {seq}`: 409 if the file changed since `base_version`.
-- `PATCH /files/{file_id} {path} -> {seq}`: rename or move. `version` stays the same, so it never conflicts with an edit; of two concurrent moves, the last wins. 409 if `path` is taken, 404 if the file was deleted.
-- `POST /files:batch {ops:[put | delete | move] // up to 100} -> {results:[{file_id, version, seq}]}`: one transaction, for sync bursts and folder renames (a folder is only a path prefix, so each file in it moves). One failing op rejects the batch.
-- Chunk lists use page numbers (1,000 per page): a version never changes, so pages can be fetched in parallel. `/changes` uses a cursor (up to 1,000 entries): a file that changes during paging moves to a higher `seq` and shows up again, never skipped.
-- `/changes` returns 410 if the device may have missed a delete (FR3 edge cases).
-- Signed bearer token on every call; another user's `file_id` gets 404. Upload URLs last 15 min and accept only bytes with that SHA-256; download URLs last 5 min.
+- **Delete:** `DELETE /files/{file_id}?base_version -> {seq}`. **409 if the file changed** since `base_version`.
+- **Move or rename:** `PATCH /files/{file_id} {path} -> {seq}`. `version` stays the same, so it **never conflicts with an edit**; of two concurrent moves, **the last wins**. 409 if `path` is taken, 404 if the file was deleted.
+- **Batch:** `POST /files:batch {ops:[put | delete | move] // up to 100} -> {results:[{file_id, version, seq}]}`. **One transaction**, for sync bursts and folder renames (a folder is only a path prefix, so each file in it moves). **One failing op rejects the batch.**
+- **Paging chunk lists:** **page numbers** (1,000 per page), since a version never changes and pages can be fetched in parallel.
+- **Paging `/changes`:** **a cursor** (up to 1,000 entries), since a file that changes during paging moves to a higher `seq` and shows up again, **never skipped**. 410 if the device may have missed a delete (FR3 edge cases).
+- **Access:** signed bearer token on every call; another user's `file_id` gets **404**. Upload URLs last 15 min and accept **only bytes with that SHA-256**; download URLs last 5 min.
 
 </details>
 
@@ -117,10 +117,11 @@ The Metadata Service calls the User Service for the user's `shard_id` and routes
 <details>
 <summary>Edge cases: new files, late S3 events, abandoned uploads</summary>
 
-- The version check is a single conditional `UPDATE`, which also locks the row: a concurrent commit waits, then matches 0 rows. A new file is an `INSERT`; a taken path → 409.
-- Step 2 creates a `user_chunks` row for each new hash. A chunk is missing if `refcount = 0` and `uploaded_at` is null.
-- If a chunk's S3 event hasn't arrived by the commit, the service checks S3 with a HEAD request (metadata only, no download).
-- Each step 2 call sets `zero_since` to now on chunks with `refcount = 0`, which keeps cleanup away from an upload in progress. If a chunk was cleaned up anyway, the commit gets 400 and the client re-uploads only that chunk.
+- **Concurrent commits:** the version check is **a single conditional `UPDATE`**, which also locks the row; the second commit waits, then matches 0 rows → **409**.
+- **New file:** an `INSERT`; a taken path → **409**.
+- **Which chunks are missing:** those with **`refcount = 0` and no `uploaded_at`**. Step 2 creates a `user_chunks` row for each new hash.
+- **Late S3 event:** if it hasn't arrived by the commit, the service **checks S3 directly** with a HEAD request (metadata only, no download).
+- **Slow or abandoned upload:** each step 2 call resets `zero_since` on chunks with `refcount = 0`, which **keeps cleanup away for 7 days**. If a chunk was cleaned up anyway, the commit gets **400** and the client re-uploads only that chunk.
 
 </details>
 
@@ -157,9 +158,13 @@ sequenceDiagram
 <details>
 <summary>Edge cases: deletes, moves, very old cursors</summary>
 
-- **Delete or move:** commits like FR1 step 4, without the chunk work. A delete that gets 409 lost to a newer edit, so the client downloads that edit back. A move that gets 409 uses a conflicted-copy name.
-- **Applying a page:** if another file still holds the target path, that file gets a temporary name first. A file with unsynced local edits is a conflict (step 1). Applying a page twice after a crash is harmless. The device's own changes already match its local database, so they need no work.
-- **Old cursor:** deleted files are purged after 30 days. If the cursor is below `purged_through_seq`, the device may have missed a delete, so it gets 410 and lists everything from `cursor=0`. A file synced before but missing from the listing was deleted; one with no sync record is new locally and gets uploaded. The listing's cursor carries the `purged_through_seq` from when it started, so earlier purges don't cause another 410.
+- **Delete vs. edit:** a delete that gets 409 lost to a newer edit: **the edit wins**, and the client downloads it back.
+- **Move to a taken path:** 409, so the client uses **a conflicted-copy name**. Deletes and moves commit like FR1 step 4, without the chunk work.
+- **Path still held locally** by another file: that file gets **a temporary name** first.
+- **Unsynced local edits** to a file that changed remotely: **a conflict** (step 1).
+- **Crash while applying a page:** applying it again is **harmless**. The device's own changes already match its local database, so they need no work.
+- **Very old cursor:** deleted files are purged after **30 days**. A cursor below `purged_through_seq` may have missed a delete, so it gets **410** and the client lists everything from `cursor=0`.
+- **Reading that listing:** synced before but missing → **deleted**; no sync record → new locally, **upload**. The listing's cursor carries the `purged_through_seq` from when it started, so earlier purges **don't cause another 410**.
 
 </details>
 
@@ -173,7 +178,7 @@ sequenceDiagram
 <details>
 <summary>Routine choices: S3, CDN, change feed, SSE</summary>
 
-- **File content: S3, not our own storage.** Our own would cost less at exabytes but takes years to build; revisit at 5×.
+- **File content: S3, not our own storage.** Our own would cost less at exabytes but takes years to build; **revisit at 5×**.
 - **Downloads: CDN, not S3 directly.** Chunks never change, so they cache well, and CDN egress is cheaper at this volume.
 - **Change feed: `files` ordered by `last_seq`, not a change log.** Devices need each file's current state, not its history.
 - **SSE, not WebSockets.** Traffic is one-way.
