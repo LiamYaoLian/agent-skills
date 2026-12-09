@@ -86,7 +86,6 @@ Assumed numbers, with expected growth already included.
 flowchart LR
   D[Client<br/>file watcher, chunker,<br/>local database] --> GW[API Gateway<br/>auth, rate limit]
   GW --> MS[Metadata Service<br/>upload URLs, commits,<br/>changes]
-  MS -.-> US[User Service<br/>identity, shard_id]
   MS --> PG[(Sharded Postgres<br/>files, versions,<br/>chunks)]
   D -->|presigned PUT| S3[(S3 chunks)]
   S3 -.->|PUT events via SQS<br/>set uploaded_at| MS
@@ -100,7 +99,7 @@ flowchart LR
 ```
 
 ## 8. How Each Functional Requirement Works
-The Metadata Service calls the User Service for the user's `shard_id` and routes to that shard.
+The Metadata Service finds the user's shard by hashing `user_id` into one of 8,192 fixed buckets, each mapped to a shard.
 
 **FR1 Upload** (decisions 1, 2, 3)
 1. **Chunk:** the client cuts the file where a **rolling hash of the content** says to, so an insert **changes only nearby chunks**, and hashes each chunk with SHA-256.
@@ -228,7 +227,7 @@ Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targ
 ### Scalability (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB (1T files, ~1.2T versions, ~1T chunk rows). | ~350 shards of 2 TB. Each user's shard is looked up, not computed, so **users can move to a new shard one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
+| **Metadata size:** ~0.7 PB (1T files, ~1.2T versions, ~1T chunk rows). | ~350 shards of 2 TB. Adding a shard **moves only some of the 8,192 buckets**. | Hashing straight to a shard: adding one moves nearly everyone. |
 | **Connections:** ~100M at peak. | **Any instance can serve any device**, so we just add instances (~100k connections each, so ~1,000 instances). Each subscribes in Redis to its users' channels (~10 GB in total). A Redis failover can lose nudges, so **devices then check `/changes` themselves**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
 | **One busy user** (uploads 100k files). | One user's commits run one at a time, since each takes the next `seq` from the same row (~5 ms each, so ~8 min for 100k). **The upload takes far longer** (~200 GB, over 4 hours at 100 Mbps), so this isn't the bottleneck. Their other devices get **at most one nudge per second**, plus a final one if more arrived. | A batch commit endpoint: only helps when a huge folder is renamed or deleted, since nothing is uploaded. |
 
