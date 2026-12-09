@@ -1,233 +1,183 @@
 # Real-time Air Traffic Control Design Doc
 
 ## 1. Functional Requirements
-- **FR1** Aircraft **report their position** (latitude, longitude, altitude, speed, heading) at a **configurable interval**, 1–10 s, which supervisors set per airspace volume (a block of airspace with its own rules).
-- **FR2** Controller screens **show the live position** of every tracked aircraft in view.
+- **FR1** Aircraft **report their position** (latitude, longitude, altitude, speed, heading) at a **configurable interval**, 1–10 s, set per airspace volume (a block of airspace with its own rules).
+- **FR2** Controller screens **show the live position** of all tracked aircraft.
 - **FR3** The system **detects separation violations in 3D**, both current and predicted up to **120 s ahead**, and **alerts controllers**.
 - **FR4** Controllers **look up a flight's details** and its **track over the last 24 h**.
-- **Assumption:** two aircraft violate separation when they are closer than 3 NM (near airports) or 5 NM (en route) horizontally **and** 1,000 ft vertically.
-- **Out of scope:** oceanic airspace (much larger minima), ground stations and the uplink to aircraft (other teams), filing flight plans, spoofed reports, aircraft on the ground, resolving conflicts, acknowledging alerts, controller handoffs, own user/auth.
+- **Assumption:** two aircraft violate separation when they are closer than 3 NM (near airports) or 5 NM (elsewhere) horizontally **and** 1,000 ft vertically.
+- **Out of scope:** more than one facility, ground stations and the uplink to aircraft (other teams), filing flight plans, spoofed reports, aircraft on the ground, advice on resolving conflicts, long-term track storage, own user/auth.
 
 ## 2. Non-Functional Requirements
 
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Live tracks, alerts (FR2, FR3): AP**; an old position marked as old beats a blank screen. **Flight details and history (FR4): AP**, eventual. **Interval changes (FR1): CP**: if the national primary is unreachable, the change fails and the current intervals stay in force, which is safe. |
-| **Performance** | Report received → on screen: p99 **< 1 s**. Alert on screen: p99 **< 2 s** after the report that reveals the conflict. Flight details: p95 < 300 ms. Track history: p95 < 1 s per page. |
+| **Consistency vs. availability** | **Live positions and alerts (FR2, FR3): AP**; an old position marked as old beats a blank screen. **Lookups (FR4): AP**, eventual. **Interval changes (FR1): CP**: if the database primary is unreachable, the change fails and the current interval stays in force, which is safe. |
+| **Performance** | Report received → on screen: p99 **< 1 s**. Alert on screen: p99 **< 2 s** after the report that reveals the conflict. Flight details: p95 < 300 ms. Track: p95 < 1 s per page. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Fault tolerance** | **Alerting never stops silently**: any single failure leaves it working; if it does stop, screens say so within 3 s. |
-| **Correctness** | **No missed pair**: every two tracked aircraft whose current courses break separation within 120 s are alerted. |
-| **Availability** | Display and alerting **99.999%** per facility (~5 min/year); FR4 and interval changes 99.9%. |
+| **Correctness** | **No missed conflict**: every two tracked aircraft whose current courses break separation within 120 s are alerted. |
+| **Fault tolerance** | **No silent failure**: if positions or alerts stop updating, screens say so **within 5 s**. One failed server doesn't stop either for longer than that. |
 
-**Not prioritized:** durability (the next report replaces a lost one), audit (raw reports and alerts are kept 90 days, enough to replay an incident), security (closed network; spoofing is out of scope), fairness (no competing tenants), low cost (safety justifies double hardware).
+**Not prioritized:** availability (covered under fault tolerance), durability (the next report replaces a lost one), audit (alerts are saved, nothing more is required), security (closed network), fairness (every screen gets the same data), low cost (a handful of servers).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
 
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
-| 1 | No single failure may hide a conflict. | Run **two independent copies ("halves") of the whole system, both live**. Screens take tracks from one and **alerts from both**. | Active-passive: no alerts while the standby notices and takes over. One cluster with replicas: a shared broker or database can stop everything. | Double hardware; an alert only one half sees may be false |
-| 2 | A broken pipeline looks just like a quiet sky. | **Heartbeats travel the same path as reports**, and the **screen itself** judges each half by them. | Process health checks: they pass while a process is stuck or its input is cut. | A brief stall can switch screens needlessly |
-| 3 | Two aircraft 45 NM apart can be in conflict 120 s later. | Every second, **one process per half** compares **predicted paths, solved exactly**. | Current distance only: no warning time. Testing the paths every 5 s: 24× the work, and can skip a brief conflict. Splitting the airspace across processes: pairs at the edges need extra coordination. | Straight-line prediction: late alerts in turns, false ones when a climb is about to level off |
-| 4 | Aircraft cross borders between facilities, and the links between facilities can fail. | **Each region works alone**, tracking aircraft up to **50 NM beyond its border** from the reports themselves. | One national system: a network cut blinds facilities. Regions exchanging tracks: border conflicts are missed when the link is down. | Aircraft near a border are processed twice |
-| 5 | Reports arrive late, repeated, or not at all. | Keep **one track per aircraft**, **predict it forward** while reports are missing, and **never remove it silently**. | Showing the latest report: at 600 kt, a 10 s old one is 1.7 NM off. Resending lost reports: the next one is fresher. | A predicted position can be wrong, so it's marked |
-| 6 | Positions must reach screens in under 1 s, yet be kept for 24 h. | **The live path is a replayable stream (Kafka) plus memory**; databases are only filled from the stream. | Writing to a database that screens poll: a slow database would freeze the display. | A restarted process must rebuild its memory from the stream |
+| 1 | Controllers need a conflict **before** it happens. | Every second, **compare the predicted paths of all pairs**, 120 s ahead. | Searching for aircraft within 3 NM: by then, separation is already lost. | Paths are assumed straight: late alerts in turns, false ones when a climb is about to level off |
+| 2 | Screens and alerts can't wait for a database. | **One service holds all live positions in memory**, checks conflicts and feeds the screens. It reads from Kafka; **the database is off the live path**. | Polling a database: if it slows down, so do the alerts. Positions in Redis: 500 aircraft fit in one process, and Redis is one more thing to fail. | Every instance handles all aircraft |
+| 3 | A broken pipeline looks just like a quiet sky. | **Heartbeats travel the same path as reports**, and **the screen itself** warns when they get old. | Watching Kafka consumer lag: it stays at 0 when reports stop arriving. | A brief stall shows a warning |
+| 4 | Connections and servers fail mid-stream. | **Every connection starts with a full snapshot**, and **two instances** each hold the full picture. | Replaying missed messages: needs sequence numbers, to deliver positions that are already old. | A few seconds without updates while a screen reconnects |
 
 ## 4. Constraints
-Assumed numbers, with expected growth (drones, air taxis) already included.
+Assumed numbers for one facility, with expected growth already included.
 
-- **Traffic:**
-  - 20 regions, one facility each. 60k aircraft at peak (30k average); **9k in the busiest region**, including its 50 NM margin.
-  - Sized for every aircraft reporting each second, each report heard by ~3 ground stations: **27k received reports/s** in the busiest region (9k/s without repeats).
-  - ~200 controller workstations per facility, each showing up to 300 aircraft; ~20 FR4 queries/s.
-- **Data:** ~150 B per report; ~60k flight plans/day; tracks kept 24 h, raw reports and alerts 90 days.
-- **Fixed limits:**
-  - Regulation: separation minima as in section 1; **on-premises only**, so no managed cloud services.
-  - Each facility has two machine rooms with **separate power and network**. Ground stations send everything to both.
+- **Traffic:** **500 aircraft** at peak, up to 500 reports/s. Each may be heard by ~3 ground stations, so ~1,500 received/s. **30 screens**; FR4 lookups ~5/s.
+- **Data:** ~150 B per report; ~5k flight plans/day; tracks kept 24 h.
+- **Fixed limits:** the separation minima in section 1 are set by the regulator.
 
 ## 5. API
 **Report positions (FR1)**
-- gRPC `ReportPositions(stream {station_id, reports:[{aircraft_id // 24-bit transponder address, callsign, lat, lng, pressure_altitude_ft, vertical_rate_fpm, ground_speed_kt, heading_deg // direction over the ground, report_time // aircraft GPS time}]})`: one stream from each ground station to each half. A station sends **a message every second even if it hears no aircraft**.
-- `PUT /report-intervals/{airspace_volume_id} {interval_s // 1–10} -> {interval_s, updated_at}`: 503 if the national primary is unreachable.
+- gRPC `ReportPositions(stream {station_id, reports:[{aircraft_id // transponder address, callsign, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg // direction over the ground, report_time // aircraft GPS time}]})`: one stream per ground station, with **a message every second even if it hears no aircraft**.
+- `PUT /airspace-volumes/{airspace_volume_id}/report-interval {interval_s // 1–10} -> {interval_s}`
 
-**Live display and alerts (FR2, FR3)**
-- `WS /display/stream`: the workstation opens **one to each half**.
-  - Client sends `{viewport, min_altitude_ft, max_altitude_ft}` on connect and when the view changes.
-  - Server sends, every 250 ms: `{tracks:[{aircraft_id, callsign, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg, status // active, coasting (predicted) or lost}], alerts:[{aircraft_ids // the pair, type // predicted or current, seconds_to_violation}], health:{tracks_as_of, alerts_as_of, stations_heard}}`
+**Live positions and alerts (FR2, FR3)**
+- `GET /airspace/stream -> text/event-stream`: first a `snapshot`, then an `update` every 250 ms with the aircraft that changed. Both contain:
+  - `aircraft:[{aircraft_id, callsign, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg, status // active, coasting (position is predicted) or lost}]`
+  - `alerts:[{aircraft_ids // the pair, type // predicted or current, seconds_to_violation}]`: always **all active ones**
+  - `health:{positions_as_of, alerts_as_of, silent_stations}`
 
 **Look up a flight (FR4)**
-- `GET /aircraft/{aircraft_id} -> {track, flight_plan // null if none was filed}`
-- `GET /aircraft/{aircraft_id}/track?from&to&cursor -> {points:[{time, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg}], next_cursor}`
+- `GET /aircraft/{aircraft_id} -> {last_position, flight_plan // null if none was filed}`
+- `GET /aircraft/{aircraft_id}/track?from&to&cursor -> {points:[{report_time, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg}], next_cursor}`
 
 <details>
-<summary>Search by callsign, reading intervals, paging, and access rules</summary>
+<summary>Reading intervals, past alerts, paging, and access rules</summary>
 
-- **Search:** `GET /flights?callsign=UAL123 -> {matches:[{aircraft_id, flight_id}]}`, **at most 20**.
-- **Read intervals:** `GET /report-intervals -> {volumes:[{airspace_volume_id, interval_s}]}`, at most ~2,000. **The uplink team polls it** and passes the intervals on to aircraft.
-- **Paging tracks:** **a cursor** (the last point's time), up to 5,000 points per page, since new points keep arriving and each page seeks straight to its start. `from` more than 24 h ago → **400**.
-- **Access:** the facility's login supplies the caller's identity; only the **`supervisor`** role can change intervals.
+- **Read intervals:** `GET /airspace-volumes -> {volumes:[{airspace_volume_id, interval_s}]}`, at most ~100. **The uplink team polls it** and passes the intervals on to aircraft.
+- **Past alerts:** `GET /alerts?from&to&cursor -> {alerts, next_cursor}`, 100 per page.
+- **Paging:** **a cursor** (the last item's time), since new rows keep arriving. Tracks return up to 5,000 points per page.
+- **Access:** the facility's login supplies the caller's identity; only a **supervisor** can change intervals.
 
 </details>
 
 ## 6. Database Schema
-Each half has its own copy of every store. Only `report_intervals` has a shared primary, and each half reads its own replica.
-
 | Store / table | Fields |
 |---|---|
-| Kafka `position_reports` | aircraft_id (partition key), the report fields from section 5, station_id, received_at. Also carries heartbeats: ingest_instance_id, sent_at, stations_heard |
-| Kafka `tracks` | aircraft_id (partition key), lat, lng, pressure_altitude_ft, vertical_rate_fpm, ground_speed_kt, heading_deg, status, callsign, flight_id, airspace_volume_id, report_time. Also carries the forwarded heartbeats |
-| Kafka `alerts` (one partition, so a cycle's end record follows its alerts) | aircraft_ids (sorted pair), type, seconds_to_violation, cycle_time. Cycle end record: cycle_time, tracks_as_of (oldest heartbeat among the `tracks` partitions) |
-| TimescaleDB `track_points` | aircraft_id + time (index), lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg, flight_id. Partitioned by hour, so old data is dropped, not deleted row by row |
-| Postgres `flight_plans` | flight_id (PK), callsign (index), aircraft_id, aircraft_type, origin, destination, departure_time, assigned_altitude_ft, route |
-| Postgres `airspace_volumes` | airspace_volume_id (PK), boundary (polygon), floor_ft, ceiling_ft, separation_nm (3 or 5) |
-| Postgres `report_intervals` | airspace_volume_id (PK), interval_s, previous_interval_s, updated_by, updated_at |
-| Object store `archive/{date}/{hour}/` | raw reports and alerts, Parquet |
+| Kafka `position_reports` (one partition, so reports and heartbeats stay in order; ~225 KB/s is far below its limit) | aircraft_id, callsign, lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg, report_time, station_id. Heartbeats: station_id, heard_at |
+| Postgres `track_points` (TimescaleDB extension, partitioned by hour) | aircraft_id + report_time (PK), lat, lng, pressure_altitude_ft, ground_speed_kt, heading_deg |
+| Postgres `flight_plans` | flight_id (PK), callsign + departure_time (index), aircraft_type, origin, destination, route |
+| Postgres `airspace_volumes` | airspace_volume_id (PK), boundary (polygon), floor_ft, ceiling_ft, separation_nm (3 or 5), interval_s |
+| Postgres `conflict_alerts` | alert_id (PK), aircraft_id_a, aircraft_id_b, detected_at (index), separation_lost_at (null if it never was), resolved_at |
 
 ## 7. High-Level Architecture
 ```mermaid
 flowchart LR
   AC[Aircraft] --> GS[Ground stations<br/>other team]
-  FP[Flight plan system<br/>other team]
-  CFG[(National Postgres<br/>report_intervals primary)]
-  subgraph HA["Half A (half B is an identical, independent copy)"]
-    IN[Ingest<br/>validates reports,<br/>adds heartbeats] --> KR[(Kafka<br/>position_reports)]
-    KR --> TR[Tracker<br/>one track per aircraft]
-    TR --> KT[(Kafka tracks)]
-    KT --> CD[Conflict Detector<br/>checks all pairs<br/>every second]
-    CD --> KA[(Kafka alerts)]
-    KT --> DS[Display Service<br/>pushes every 250 ms]
-    KA --> DS
-    KT --> HW[History Writer] --> TS[(TimescaleDB<br/>track_points, 24 h)]
-    KR --> AR[Archiver]
-    KA --> AR
-    AR --> OS[(Object store<br/>90 days)]
-    QS[Query Service<br/>flight lookups,<br/>intervals] --> TS
-    KT --> QS
-    QS --> PG[(Postgres<br/>plans, airspace,<br/>intervals replica)]
-    PG --> TR
-  end
-  HB[Half B]
-  GS --> IN
-  GS --> HB
-  FP --> QS
-  QS -->|interval changes| CFG
-  CFG -.->|replicates| PG
-  DS -->|tracks, alerts, health| WS[Controller workstation<br/>picks a half for tracks,<br/>merges alerts from both]
-  HB -->|tracks, alerts, health| WS
-  WS --> QS
+  GS -->|gRPC| IN[Ingest, 2 instances<br/>validates reports,<br/>adds heartbeats]
+  IN --> K[(Kafka<br/>position_reports)]
+  K --> AS[Airspace Service, 2 instances<br/>live positions in memory,<br/>conflict checks every second]
+  AS -->|SSE: snapshot, then updates| SC[Controller screens]
+  K --> HW[History Writer]
+  HW --> PG[(Postgres + TimescaleDB<br/>tracks, plans, airspace, alerts)]
+  AS -.->|saves alerts in the background| PG
+  FP[Flight plan system<br/>other team] --> FS[Flight Service<br/>lookups, intervals]
+  FS --> PG
+  SC --> FS
 ```
 
 ## 8. How Each Functional Requirement Works
-**FR1 Report positions** (decisions 1, 2, 4)
-1. **Send:** each ground station streams what it hears to **both halves** of every region it covers.
-2. **Validate:** Ingest drops impossible reports and those outside the region's **50 NM margin**.
-3. **Publish:** it writes the valid reports to the Kafka topic `position_reports`, keyed by aircraft, so **all copies of a report reach the same Tracker**.
-4. **Heartbeat:** every 250 ms, Ingest also writes a heartbeat to **every partition**, with the **stations it heard from** in the last 2 s.
+**FR1 Report positions** (decision 3)
+1. **Send:** ground stations stream the reports they hear to Ingest.
+2. **Validate:** Ingest drops impossible values and any `report_time` over **2 s ahead or 10 s behind**.
+3. **Publish:** it writes valid reports to Kafka, plus **a heartbeat for each station message**, even an empty one.
+4. **Change the interval:** a supervisor's `PUT` updates `airspace_volumes`, and the uplink team passes it on to aircraft.
 
-**Tracking** (feeds FR2–FR4; decision 5)
-1. **Merge:** for each aircraft, the Tracker uses the **first copy** of each report and ignores any that isn't newer than the last one used.
-2. **Smooth:** a Kalman filter (blends each new position with the predicted one) removes jitter and estimates velocity.
-3. **Coast:** after **3 missed intervals**, the track is marked `coasting` and moves on at its last velocity. After **60 s** it's marked `lost`, and **stays on screen at its last reported position** until the controller dismisses it.
-4. **Publish:** the track goes to `tracks` with its flight plan and airspace volume, and **heartbeats are passed on in order**, so a stuck Tracker holds them up too.
+**FR2 Show live positions** (decisions 2, 3, 4)
+1. **Update:** each Airspace Service instance reads **all** reports and keeps the latest per aircraft, ignoring any whose **`report_time` isn't newer**. That handles both repeats and late arrivals.
+2. **Coast:** after **3 missed intervals**, an aircraft is marked `coasting` and moved along its last course. After 60 s it's marked `lost`, and **stays on screen for 10 min** at its last reported position.
+3. **Push:** a screen connects to either instance and gets **a full snapshot, then changes** every 250 ms. It receives all aircraft, so panning and zooming need no server call.
+4. **Warn:** the screen shows "not updating" and **reconnects to the other instance** (it knows both addresses) when `positions_as_of` (the newest heartbeat) or `alerts_as_of` is **over 4 s old**, or nothing arrives for 4 s.
 
 <details>
-<summary>Edge cases: bad reports, interval changes, missing flight plans, landings</summary>
+<summary>Edge cases: backlogs, unknown aircraft, landings, restarts</summary>
 
-- **Impossible report:** altitude above 60,000 ft, speed above 1,000 kt, or `report_time` over 2 s ahead or 10 s behind. **Dropped and counted**; page if over 1% are dropped for 10 s, which may mean our own clock is wrong.
-- **Interval change:** the new value reaches the halves' replicas and the uplink within seconds, but an aircraft may use the old one a little longer. For 5 min, the Tracker waits for **3 of the longer interval**.
-- **Flight plan:** matched by callsign from an in-memory copy refreshed every 10 s. **No match, or Postgres down:** the aircraft is **still tracked and checked**, just without a plan.
-- **Landing:** a track that goes silent at runway height at an airport is **removed without a `lost` mark**.
+- **Backlog after a network stall:** ground stations send **only each aircraft's latest report**, so old ones don't delay new ones.
+- **No flight plan:** the aircraft is **still tracked and checked**, since live positions are keyed by `aircraft_id`, not by flight.
+- **Landing:** an aircraft that goes silent at runway height at an airport is **removed without a `lost` mark**.
+- **Instance restart:** it **replays the last 10 min** of Kafka before accepting screens, so `lost` aircraft are still there.
 
 </details>
 
-**FR2 Show live positions** (decisions 1, 2, 6)
-1. **Hold:** each Display Service instance reads all of its half's `tracks` and `alerts` and keeps **the latest state in memory**.
-2. **Push:** every 250 ms it sends each workstation the tracks in view that changed, all current alerts for aircraft in view, and **how fresh its data is** (`health`).
-3. **Choose a half:** the workstation draws tracks from one half. It switches **within 1.5 s** if that half goes silent or its `tracks_as_of` is over 1 s old, or within 3 s if the other half **hears more stations**.
-4. **Warn:** if neither half is fresh, **the workstation itself** shows "positions not updating".
-
-Both halves already track every aircraft, so **switching copies no state**.
-
-**FR3 Detect separation violations** (decisions 1, 3)
-1. **Align:** every second, the Detector moves every `active` and `coasting` track to **the same instant**.
-2. **Narrow down:** it puts each aircraft into every grid cell that its **next 120 s of flight** touches, and compares only aircraft that share a cell.
-3. **Solve:** for each pair, it calculates when they are too close horizontally and when vertically. **If the two periods overlap** within 120 s, that's a conflict: `current` if it's happening now, otherwise `predicted`.
-4. **Publish:** it writes every active alert to `alerts`, then **an end record with the age of the tracks it used**, which becomes `alerts_as_of`.
-5. **Show:** the workstation shows an alert if **either half** reports it. If `alerts_as_of` is over **2.5 s** old on both halves, it shows "conflict alerts unavailable".
+**FR3 Detect separation violations** (decision 1)
+1. **Align:** every second, each Airspace Service instance moves all `active` and `coasting` aircraft to **the same instant**, using speed, heading, and the climb rate over the last ~10 s.
+2. **Solve:** for **every pair**, it calculates when they are too close horizontally and when vertically. **If the two periods overlap** within 120 s, that's a conflict: `current` if it's happening now, otherwise `predicted`.
+3. **Alert:** the next push carries it to **every screen**. `alerts_as_of` is the age of the positions used in **the last completed check**, so a stuck check shows up too.
+4. **Save:** the alert is written to `conflict_alerts` **in the background**, so a database problem never delays it.
 
 <details>
-<summary>Edge cases: borders, flicker, failed checks, alerts from a failed half</summary>
+<summary>Edge cases: flicker, saving once, airspace data</summary>
 
-- **Pairs across a border:** a region checks every pair with at least one aircraft inside it. Two 600 kt aircraft head-on close 40 NM in 120 s; with the 5 NM minimum that's 45 NM, **inside the 50 NM margin**.
-- **Flicker:** an alert appears on the **first** cycle that finds it and clears after **3 cycles in a row** without it.
-- **A check that errors** is **shown as an alert**, not skipped.
-- **Alert from a half that then fails:** it stays until the other half has completed **3 cycles without it**.
+- **Flicker:** an alert appears on the **first** check that finds it and clears after **3 checks in a row** without it.
+- **Saving once:** both instances find the same conflict, but **only the one holding a Postgres lock saves it**. If it fails, the other takes the lock and saves the alerts that are active then.
+- **Airspace data** is kept in memory and refreshed every 10 s. An instance that starts while Postgres is down uses **5 NM everywhere**, the safer value.
 
 </details>
 
 **FR4 Look up a flight**
-1. **Details:** the Query Service takes the latest track from memory (it reads `tracks` too) and the plan from `flight_plans`.
-2. **History:** it reads `track_points` by aircraft and time. The History Writer fills that table from `tracks`, in **one batch per second**.
-3. **On error**, the workstation **asks the other half**.
+1. **Store:** the History Writer copies reports from Kafka to `track_points` in **one batch per second**; a repeated report has the same key and is skipped.
+2. **Details:** the Flight Service returns the aircraft's last point and the flight plan that matches its callsign and time.
+3. **Track:** it reads `track_points` by aircraft and time.
 
 ## 9. Deep Dive
 
 ### Component tech choices
-The two halves, the single Detector, and keeping databases off the live path are decisions 1, 3 and 6. The rest could be swapped without changing the design:
+In-memory positions and keeping the database off the live path are decision 2. The rest could be swapped without changing the design:
 
 <details>
-<summary>Routine choices: Kafka, Tracker, TimescaleDB, in-memory state, WebSocket</summary>
+<summary>Routine choices: Kafka, TimescaleDB, SSE, gRPC</summary>
 
-- **Stream: Kafka** (3 brokers per half), not UDP multicast. A restarted process can **replay what it missed**.
-- **Tracker: our own service**, not Flink. Its state is **rebuilt from the last 60 s of reports**, so it doesn't need Flink's checkpoints.
-- **Track history: TimescaleDB**, not Cassandra. One server per half is enough, and the team **already runs Postgres**.
-- **Latest tracks: memory in each instance**, not Redis. It's ~9 MB (9k tracks × ~1 KB), and Redis would be **one more thing to fail**.
-- **Push: WebSocket**, not SSE. The workstation also **sends its view** as the controller pans and zooms.
+- **Stream: Kafka**, not direct calls from Ingest. A restarted instance can **replay what it missed**, and a slow History Writer doesn't hold up the screens.
+- **Tracks: TimescaleDB**, not Cassandra. It's a Postgres extension, so there's **one database to run**, and dropping old hours is cheap.
+- **Push: SSE**, not WebSocket. Every screen gets the same data, so traffic is **one-way**.
+- **Reports: gRPC**, not WebSocket. Both ends are servers owned by different teams, and gRPC gives them **a typed contract**.
 
 </details>
 
-### Fault tolerance: alerting never stops silently (decisions 1, 2, 5)
-The main risk is **a half that looks healthy but isn't**, for example because its input was cut. Heartbeats cross every step from Ingest to the screen, so a stall anywhere shows up as old data.
+### Correctness: no missed conflict (decision 1)
+The main risk is **an aircraft that doesn't fly straight**. Predictions are redone every second, so a turn is picked up as soon as reports show it, but with **less than 120 s of warning**. We accept that.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **One half loses its ground station feed.** Its processes and heartbeats still run. | Heartbeats count **stations heard**, so screens switch to the half that hears more. Page after 10 s. | Counting reports: they also drop on a quiet night. |
-| **The same bad report crashes both halves**, since both receive it. | The Tracker handles **each report in isolation**: one that fails is set aside and counted, and the rest continue. Page on the first one. | Restart and retry: it crashes again on the same report. |
-| **Tracker or Detector crash.** | **The other half covers** while the process restarts and replays the last 60 s of its input (~10 s). Page when `alerts_as_of` is over 30 s old. | A standby of each in every half: the other half already does this. |
-| **A ground station fails.** | Most aircraft are heard by ~3 stations. The rest **coast, then show as `lost`**. Page when a station is silent for 10 s. | Hiding silent aircraft: they're still in the air. |
+| **Positions have different ages:** at 600 kt, a 10 s old one is 1.7 NM off. | **Move all aircraft to the same instant** first, using the aircraft's `report_time`. | Comparing positions as received: the error is over half the 3 NM minimum. |
+| **A conflict is brief**, such as two aircraft crossing. | **Solve for the exact times** they are too close. | Testing the paths every few seconds: can step over it. |
+| **The two aircraft are under different minima.** | Use **the larger one**. | The smaller: alerts too late. |
+| **False alerts when a climb levels off.** | Accepted: **a false alert is safer than a missed one**. Track the rate, since too many teach controllers to ignore them. | Assuming aircraft level off as planned: misses the ones that don't. |
 
-With one half down there is no backup, so that **pages after 30 s**.
-
-### Correctness: no missed pair (decisions 3, 5)
-The main risk is **an aircraft that doesn't fly straight**. Predictions are redone every second, so a turn or climb is picked up as soon as the track shows it, but with **less than 120 s of warning**. We accept that.
+### Fault tolerance: no silent failure (decisions 3, 4)
+The main risk is **a screen that looks normal but is out of date**. Heartbeats cover every step from ground station to screen, so a stop anywhere triggers the warning in FR2 step 4.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **The grid skips a pair.** | Each path is widened on every side by **half the largest minimum** (2.5 NM and 500 ft), so two aircraft that could get too close always share a cell. A pair under different minima uses **the larger one**. | Half of each aircraft's own minimum: 1.5 + 2.5 = 4 NM, which misses pairs 4–5 NM apart where the two rules meet. |
-| **Reports have different ages.** | Positions are aligned using **`report_time` from the aircraft's GPS**. | Time received: delays differ between stations. |
-| **False alerts when a climb levels off.** | Accepted: **a false alert is safer than a missed one**. Track the rate, since too many teach controllers to ignore them. | Assuming aircraft stop at their assigned altitude: misses the ones that don't. |
+| **An Airspace Service instance crashes or hangs.** | Its screens **reconnect to the other instance**, which already has everything in memory. (If an Ingest instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | A standby that loads state on failover: a longer gap. |
+| **The same bad report crashes both instances**, since both read it. | **Each report is handled in isolation**: one that fails is skipped and counted. Page on the first. | Restart and retry: it crashes on the same report again. |
+| **One ground station goes silent.** | Screens list it in **`silent_stations`**. Aircraft no other station hears coast, then show as `lost`. Page after 10 s. | Hiding silent aircraft: they're still in the air. |
+| **Postgres is down.** | **Positions and alerts continue**; lookups and interval changes fail. Afterwards, the History Writer catches up from Kafka, and alerts held in memory are saved. Warn when it's over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
 
-### Availability: 99.999% for display and alerting (decisions 1, 4)
-The main risk is **one cause taking down both halves**. If each half is up 99.9% of the time and they fail independently, both are down only ~30 s a year, so shared causes decide the result:
-- **One half at a time:** software releases and airspace data go to one half and **run there for 24 h** before the other.
-- **Nothing shared on the live path:** if the national primary is down, only **interval changes** stop.
-- **Assumed:** the ground stations keep feeding both halves. If they feed neither, screens show "positions not updating".
+**Assumed:** Kafka (3 brokers) stays up. If it doesn't, screens show the warning and controllers fall back to manual procedures.
 
 ### Performance
-The live path (decision 6) meets the 1 s target. Two more things are needed:
-- **Alerts in 2 s:** waiting for the next cycle can take 1 s, so the checks must be fast: **the grid** cuts the pairs to compare (see Scalability).
-- **Track history in 1 s:** we store **one merged track per aircraft**, indexed by aircraft and time, not each station's copy.
+The in-memory live path (decision 2) meets the 1 s and 2 s targets. Tracks come from **one index range scan**, by aircraft and time.
 
-### Scalability (decisions 3, 4)
-Each region carries only its own load, so the busiest one sets the size.
+### Scalability
+One facility is small, so nothing needs sharding:
+- **Conflict checks:** 500 aircraft make ~125k pairs, **~6 ms per second** of one core (~50 ns per pair, estimated).
+- **Screens:** 30 × 500 updates/s × ~100 B is ~1.5 MB/s.
+- **Tracks:** up to 43M rows, ~4 GB, for 24 h.
 
-| Issue | Resolution | Not chosen, and why |
-|---|---|---|
-| **The Detector is a single process:** 9k aircraft make ~40M pairs per second. | **The grid** leaves ~140k (assuming ~30 nearby aircraft each), under one core. If everyone crowds together and the grid doesn't help, all 40M still take ~2 s of CPU (~50 ns each, estimated), so **8 cores finish within the cycle**. Warn when a cycle takes over 500 ms. | Always checking all pairs: simpler, but uses up the time left for the 2 s target. |
-| **Track history:** 9k rows/s, ~47 GB a day. | Batched inserts; **whole hours are dropped** after 24 h, so one server holds it. | Keeping 90 days there: ~4 TB for rare investigations, which can use the archive. |
-
-The rest scales out: Ingest and Tracker by Kafka partition (~4 MB/s of reports), and the Display and Query Services by adding instances (display traffic is only ~6 MB/s per half). The archive holds at most ~32 TB per half.
+**If requirements grow:** for several thousand aircraft, first skip pairs too far apart to meet within 120 s. For more facilities, run **one copy of the system per facility**, each also tracking aircraft just outside its border. For ~99.999% availability, run **two fully separate copies** and show alerts from both.
