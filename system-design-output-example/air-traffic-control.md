@@ -101,16 +101,15 @@ flowchart TB
   PG[("<b>Postgres</b><br/>tracks, plans,<br/>zones, alerts")]
   FS["<b>Flight Service</b><br/>flight details and tracks"]
 
-  GS --> GW
+  GS --> IN --> K
   CL <--> GW
-  GW -->|position reports| IN --> K
+  GW -->|flight lookups| FS
+  GW <-->|viewport, live updates| DS
   K --> PU --> RD
   RD --> DS
-  GW <-->|viewport, live updates| DS
   RD <--> CD
   CD -->|alert history| PG
   K --> HW --> PG
-  GW -->|flight lookups| FS
   FS --> PG
 
   classDef external fill:#eeeeee,stroke:#888888,color:#222222
