@@ -13,15 +13,15 @@ A file hosting service: users store files in the cloud and have them synced acro
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): AP** — served from any replica of the user's shard, falling back to the primary when that version hasn't replicated yet; this takes the ~18k/s peak download reads off the primary, and downloads keep working through a failover as a side benefit. A committed version's chunk list never changes, so a lagging replica returns the right answer or none, never a wrong one; only a request for the latest version (browser `/content` without `version`) can be a few seconds stale. **Sync to other devices (FR3): eventual** — devices catch up via `/changes` in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
+| **Consistency vs. availability** | **Commit (FR1, FR3 writes): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later; a stale replica never accepts a write. **Download metadata (FR2): AP**, read from replicas (a committed version never changes). **Sync to other devices (FR3): eventual.** |
 | **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed chunks. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Durability** | A committed file version is never lost: S3's 11 nines for chunks, metadata RPO 0 (no committed write lost), and no chunk deleted while any version references it. |
-| **Correctness** | A commit is one atomic shard transaction that rejects a stale `base_version` (concurrent edits become a conflicted copy); no device ever sees a half-written file; every device converges to the server's state. |
-| **Low cost** | Storage dominates (~2 EB): blended storage cost under half of S3 Standard. |
+| **Durability** | No committed version lost: S3's 11 nines for chunks, RPO 0 for metadata, no chunk deleted while a version uses it. |
+| **Correctness** | Atomic commits; a stale `base_version` becomes a conflicted copy, never a lost edit; no half-written files; all devices converge. |
+| **Low cost** | Storage (~2 EB) under half the S3 Standard price. |
 
 **Not prioritized:**
 - **Availability:** the desktop client works offline from its local copy and retries; a managed multi-AZ database and S3 (99.9%+) are enough.
