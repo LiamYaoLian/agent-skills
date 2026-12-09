@@ -32,7 +32,7 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | 2 | Billing needs exact counts, but a stream can have bugs and miss very late clicks. | **Recount each day from the raw log** with separate code, and **replace the stream's counts**. | Trust the stream alone: a bug stays in the bill. Recount hourly: each run must reread 24 h of IDs to dedup, ~24× the ID reads. | Counting logic written twice; counts are final only the next day |
 | 3 | After a crash, the stream replays clicks and writes the same minute again. | Write each minute's **full total as an upsert**, never an increment. | Increments: a replay counts twice. A two-phase-commit sink: results wait for the next checkpoint, which delays metrics. | Hourly and daily tables can't be summed from inserts as they arrive, so the daily recount builds them |
 | 4 | One ad can draw **50k clicks/s**. | **Partition by impression, not by ad**, then count in **two stages**: 16 partial counts per ad, then their sum. | Partition by ad: one partition and one worker take the whole flood. Split only hot ads: needs an always-current hot-ad list and misses sudden spikes. | An extra counting stage; the Kafka partition count must be fixed up front |
-| 5 | Kafka can be slow or down when a user clicks, and advertisers shouldn't pay for a click that got no redirect. | **Redirect even if Kafka hasn't stored the click**: wait at most **50 ms** for its ack, and keep retrying the write in the background. | Show an error page if there is no ack: Kafka may have stored the click anyway, so it is billed with no redirect. A second event after the redirect, counting only that one: twice the events. | Some redirected clicks are never counted: we undercharge rather than overcharge |
+| 5 | Kafka can be slow or down when a user clicks, and advertisers shouldn't pay for a click that got no redirect. | **Redirect even if Kafka hasn't stored the click**: wait at most **50 ms** for its ack. Without one, **log the click so it can be replayed**, and retry in the background. | Show an error page if there is no ack: Kafka may have stored the click anyway, so it is billed with no redirect. A second event after the redirect, counting only that one: twice the events. | A crash can still lose a few redirected clicks: we undercharge rather than overcharge. A long outage needs a manual replay |
 | 6 | Queries over months or years must return in < 1 s. | **Pre-aggregated minute, hour and day tables in UTC**, with timezones applied at query time. | Aggregate raw clicks per query: ~2B rows per day of range. Tables per timezone: one copy for each timezone in use. | Timezones at a 30- or 45-minute offset get hours and days only for the last 90 days |
 
 ## 4. Constraints
@@ -67,6 +67,7 @@ Assumed numbers, with expected growth already included.
 |---|---|
 | Postgres `ads` | ad_id (PK), advertiser_id (index), campaign_id, target_url, status |
 | Kafka `clicks` | impression_id (partition key), ad_id, received_at (server time, UTC), ip, user_agent |
+| Central log `click_pending`, `click_delivered` | `click_pending`: all Kafka `clicks` fields, so it can be replayed. `click_delivered`: impression_id, received_at. Written only when Kafka doesn't ack in time; restricted access and a 7-day TTL, since it holds IPs |
 | S3 `raw_clicks` | Kafka fields plus kafka_partition, kafka_offset. Parquet (a columnar format), because the recount reads only a few columns; one folder per hour of `received_at` (`date=2026-12-04/hour=13/`) |
 | ClickHouse `ad_clicks_1m` | ad_id + minute_ts (sort key; UTC), clicks, version (time written; for the same key, the highest wins). Partitioned by day, so the recount can swap a whole day; TTL 90 days |
 | ClickHouse `ad_clicks_1h`, `ad_clicks_1d` | ad_id + hour_ts / day_ts (sort key; UTC), clicks |
@@ -77,6 +78,8 @@ Assumed numbers, with expected growth already included.
 flowchart TB
   U([User]) <-->|click / 302 redirect| CS["Click Service<br/>verify, log click, redirect"]
   CS --> K[("Kafka<br/>7-day click log")]
+  CS -.->|only if no ack| L[("Central log<br/>undelivered clicks")]
+  L -.->|manual replay| K
   K --> F["Flink<br/>dedup, count per minute"]
   K --> KC["Kafka Connect<br/>batch clicks into files"]
   KC --> S3[("S3<br/>raw click log")]
@@ -96,12 +99,14 @@ flowchart TB
 1. **Verify:** the Click Service checks the token's signature and 24-h expiry. The token carries `target_url`, so there is **no database lookup**.
 2. **Log:** it writes the click to Kafka and waits **at most 50 ms** for the ack that it is replicated across zones (~20 ms at p99.9).
 3. **Redirect:** it returns `302` to `target_url`, **with or without the ack** (decision 5).
+4. **If there was no ack:** it writes the click to the central log (the existing logging system) as `click_pending` and **retries from memory for up to 2 min**. When Kafka acks, it logs `click_delivered`.
 
 <details>
-<summary>Edge cases: no ack in time, crashes</summary>
+<summary>Edge cases: long Kafka outage, crashes</summary>
 
-- **No ack within 50 ms** (e.g. a broker failover, ~10 s): the click stays in the instance's memory and is **retried for up to 2 min**, then dropped. A retry **can't write it twice** (idempotent producer).
-- **Crash while a click waits in memory:** redirected but **not counted**. A planned shutdown sends waiting clicks first.
+- **Pending for over 5 min** (a long outage, or a crash during the retries): the on-call engineer is paged and runs a script that **replays every `click_pending` with no `click_delivered`**. If Kafka already had the click, **dedup drops the copy**.
+- **Replay after the day's recount has run:** **rerun that day's reconciliation**, or the click isn't counted.
+- **Crash before `click_pending` leaves the instance:** redirected but **not counted**; at most about the last 50 ms of clicks plus unsent log lines.
 - **Crash after Kafka stores the click but before the 302:** the one case where a click **counts without a redirect**, limited to a few ms of one instance's clicks. If the user clicks again, it still counts once.
 
 </details>
@@ -112,12 +117,11 @@ flowchart TB
 3. **Write:** 30 s after a minute ends, its **full total is upserted** by (ad_id, minute) (decision 3). Rows are batched: one INSERT every 5 s or 50k rows.
 
 <details>
-<summary>Edge cases: late clicks, quiet partitions, replays</summary>
+<summary>Edge cases: late clicks, replays</summary>
 
 - **Late click:** the 30 s wait is the watermark (the point where Flink assumes a minute's clicks have arrived). The minute stays open 5 more minutes, so a late click makes it **write its new total**. Anything later is **counted only by the daily recount**.
 - **Partial count sent again** (10, then 11 after a late click): the second stage **keeps only the latest of each partial count**, so it adds 11, not 21.
-- **Partition with no clicks for 1 min:** **ignored by the watermark**, so it can't hold back every minute.
-- **Replay of an old day** (e.g. after a bug fix): the sink **skips days in `reconciled_days`**, so final counts are never overwritten.
+- **Flink replays an old day** (e.g. after a bug fix): the sink **skips days in `reconciled_days`**, so final counts are never overwritten.
 
 </details>
 
@@ -175,7 +179,7 @@ The biggest risk is a click that never reaches S3: the daily recount repairs any
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Kafka is down for more than 2 min**, so waiting clicks are dropped. | **Accepted** (decision 5). Page when dropped clicks > 0 for 1 min. | Save them to local disk: every Click Service instance would need a disk, a forwarder, and draining before scale-in. |
+| **Kafka is down for more than 2 min**, so retries give up. | **Replay from the central log** once Kafka is back. Page when any click is pending for > 5 min. | Local disk on each Click Service instance: lost with the instance, or needs persistent volumes. Automatic replay: one more pipeline to run for a rare outage. |
 | **The S3 writer crashes or falls behind.** | It **re-reads from its last committed offset**; the recount drops clicks stored twice. **Page when it is > 15 min behind**: Kafka keeps clicks for 7 days, which is the time left to fix it. | Exactly-once files: extra rules to prevent duplicates the recount already removes. |
 | **Flink crashes.** | Dedup state and Kafka offsets **restore from the same checkpoint**, so replayed clicks are deduplicated the same way. | Restart from the latest offset with empty state: skips clicks and forgets which impressions were counted. |
 | **A ClickHouse write fails.** | Retry with backoff; after 5 failures, **restart from the checkpoint**. Page when Flink is > 10 min behind. | Skip the minute: provisional counts stay wrong until the next day. |
@@ -194,7 +198,7 @@ The biggest risk is the stream and the recount applying different rules, so coun
 
 ### Availability (redirect 99.95%, query 99.9%)
 - **Queries turn stale before they fail.** They depend on ClickHouse, the biggest risk here: an outage shows recent dashboards up to 1 h old. A query nobody ran in the last hour gets a 503.
-- **Redirects don't depend on Kafka** (decision 5) or any database: an outage adds at most 50 ms. Waiting clicks take ~3.6 GB across all instances at peak (30 MB/s for 2 min), and **the buffer is capped**, so a long outage drops clicks instead of crashing the service.
+- **Redirects don't depend on Kafka** (decision 5) or any database: an outage adds at most 50 ms. Logging is **asynchronous**, and the retry and log **buffers are capped**, so a long outage can't block or crash the service.
 
 ### Performance
 The redirect needs no optimization: its only wait is Kafka's ack, capped at 50 ms. The other two do:
@@ -202,7 +206,7 @@ The redirect needs no optimization: its only wait is Kafka's ack, capped at 50 m
 - **Query (p95 < 1 s): read pre-aggregated rows** (decision 6), at most ~130k per query (90 days of minutes) instead of billions of raw clicks.
 
 ### Scalability (100k clicks/s, 10k queries/s)
-The biggest risk, a hot ad, is settled by decision 4: at 50k clicks/s, each of its 16 partial counts takes ~3k/s, and ClickHouse still gets one row per minute. Reads have no hot key, since only an ad's owner queries it. Stateless services scale out, Kafka takes only 30 MB/s, and minute rows add ~2.5 GB/day.
+The biggest risk, a hot ad, is settled by decision 4: at 50k clicks/s, each of its 16 partial counts takes ~3k/s, and ClickHouse still gets one row per minute. Reads have no hot key, since only an ad's owner queries it. Stateless services scale out, Kafka takes only 30 MB/s (as must the central log, unsampled, while Kafka is down), and minute rows add ~2.5 GB/day.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
@@ -231,7 +235,7 @@ Deep-dive questions on this design, with key points in bold. Numbers are at the 
 ### 2. How would you implement idempotent click tracking? (Users are logged in.)
 
 - **impression_id = one ad shown to one user once**, carried in an **HMAC-signed token**, so it can't be forged. Two clicks on that impression share the impression_id → duplicate. **Since users are logged in, add user_id to the token** and count a click only if it matches the session's user, so a shared link or a replayed token isn't counted. The session cookie is signed and **verified locally**, so the redirect gains no dependency, and a mismatch is still redirected, just not counted. (If the rule were "one click per user per ad", key by (user_id, ad_id) instead.)
-- **Producer:** idempotent, so a retry doesn't write the click twice. The user is redirected **even without Kafka's ack**, so a Kafka outage can only undercount.
+- **Producer:** idempotent, so a retry doesn't write the click twice. The user is redirected **even without Kafka's ack**; the click is then logged and retried, and **replaying it from the log is safe** because of the dedup below.
 - **Flink:** `keyBy(impression_id)`, **keep the first click**, state with a **24 h TTL = the token's lifetime** (expired tokens aren't counted). The first click is the **lowest offset**, and reconciliation uses the same rule.
 - **Lookup:** RocksDB with its **in-memory block cache**: hot keys from memory, the rest from local SSD. **Microseconds, no network hop.**
 - **Sink:** each window writes its **full total, upserted by (ad_id, minute)** → idempotent.
