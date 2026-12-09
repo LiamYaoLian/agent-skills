@@ -76,8 +76,8 @@ Assumed numbers, with expected growth already included.
 ## 7. High-Level Architecture
 ```mermaid
 flowchart TB
-  U([User]) <-->|click / 302 redirect| CS["Click Service<br/>verify, log click, redirect"]
-  CS --> K[("Kafka<br/>7-day click log")]
+  U([User]) <-->|click / 302 redirect| CS["Click Service<br/>verify, send to Kafka, redirect"]
+  CS --> K[("Kafka<br/>clicks, kept 7 days")]
   CS -.->|only if no ack| L[("Central log<br/>undelivered clicks")]
   L -.->|manual replay| K
   K --> F["Flink<br/>dedup, count per minute"]
@@ -97,7 +97,7 @@ flowchart TB
 
 **FR1 Click and redirect** (`GET /click-redirect?token=…`)
 1. **Verify:** the Click Service checks the token's signature and 24-h expiry. The token carries `target_url`, so there is **no database lookup**.
-2. **Log:** it writes the click to Kafka and waits **at most 50 ms** for the ack that it is replicated across zones (~20 ms at p99.9).
+2. **Send to Kafka:** it writes the click to the `clicks` topic and waits **at most 50 ms** for the ack that it is replicated across zones (~20 ms at p99.9).
 3. **Redirect:** it returns `302` to `target_url`, **with or without the ack** (decision 5).
 4. **If there was no ack:** it writes the click to the central log (the existing logging system) as `click_pending` and **retries from memory for up to 2 min**. When Kafka acks, it logs `click_delivered`.
 
@@ -163,7 +163,7 @@ Section 3 settles where dedup happens, the daily recount, how results are writte
 <details>
 <summary>Kafka, Flink, ClickHouse, S3, Kafka Connect, reconciliation engine, Redis, Postgres</summary>
 
-- **Click log: Kafka**, not SQS or Kinesis. SQS can't replay, and Flink and the S3 writer must each read every click. Kinesis would need 100+ shards at peak (1,000 records/s each).
+- **Click queue: Kafka**, not SQS or Kinesis. SQS can't replay, and Flink and the S3 writer must each read every click. Kinesis would need 100+ shards at peak (1,000 records/s each).
 - **Stream processor: Flink**, not Kafka Streams, which rebuilds lost state by replaying a changelog topic: slow at ~100 GB.
 - **Aggregates: ClickHouse**, not Cassandra or Druid/Pinot. Cassandra has no general group-by for timezone sums. Druid and Pinot fit the queries, but ClickHouse can also run reconciliation.
 - **Raw log: S3**, not ClickHouse or Cassandra. Far cheaper than replicated SSDs, and the source of truth must not share ClickHouse's failures.
