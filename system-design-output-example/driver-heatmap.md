@@ -37,7 +37,7 @@
 | 2 | 200k viewers look at different viewports, and all need each new minute within 15 s. | Precompute **one frame per tile per minute** (the driver count of each non-empty cell). **Every Live Service node holds all frames** of the last 20 minutes in memory. | Counting raw updates on read: ~300M rows per 20 minutes. One result per viewport: 200k to build every minute. Redis for the last 20 minutes: it's only ~100 MB, and every node must receive each frame anyway to push it, so Redis would be one more copy to run. | Viewers also get cells just outside their view; a restarted node must reload before it takes traffic |
 | 3 | Updates arrive late, so when is a minute finished? | Use the **server's receive time** and close the minute **5 s after it ends**. Later updates are dropped. | Device time: wrong clocks and updates buffered offline would keep minutes open. | A few late updates are lost |
 | 4 | After a crash, the same minute is counted and sent again, perhaps slightly differently. | A frame holds the tile's **full counts** and **replaces** any earlier copy, in memory and in storage. | Sending +1/−1 changes: a resend counts twice. Kafka transactions: readers wait up to 30 s for a commit, over the 15 s target. | The live map may briefly show a frame that is then corrected |
-| 5 | Supply history is useful for a year or more, but raw locations are personal data. | **Drop the driver ID when counting**, and keep only the counts long term. | Keeping raw updates: a year of every driver's movements in one place. | History can't be recounted after 24 h, or ever split into smaller cells |
+| 5 | Supply history is useful for a year or more, but raw locations are personal data. | **Drop the driver ID when counting**, and keep only the counts long term. | Raw updates in S3, counted again by Spark: a year of every driver's movements in one place (~1.7 TB/day), and a second set of counting rules that could disagree with Flink's. | History can't be recounted after 24 h, or ever split into smaller cells |
 
 ## 4. Constraints
 Assumed numbers for one region, with expected growth already included.
@@ -194,7 +194,7 @@ Section 3 covers the frames, the in-memory Live Service and how resends are hand
 - **Both streams: Kafka**, not direct calls or Redis pub/sub. Flink can **replay a minute** after a crash, and the Live Service and ClickHouse **each read frames at their own pace**.
 - **Counting: Flink**, not a job that counts positions in Redis every minute. Flink already **regroups from driver to tile, closes minutes and recovers its state**; the job would need all three built.
 - **Push: WebSocket**, not SSE. The client **changes its viewport on the same connection**, and frames are **binary**, which SSE can't carry without ~33% overhead.
-- **History: ClickHouse**, not Postgres or Druid. A large export reads **billions of counts**, too slow in Postgres; ClickHouse also **writes Parquet to S3 itself**, so exports need no Spark job.
+- **History: ClickHouse**, not Postgres or Parquet files in S3. A large export reads **billions of counts**, too slow in Postgres. Querying S3 files directly makes **2 s per page** hard to meet. ClickHouse also **writes Parquet to S3 itself**, so exports need no Spark job.
 - **Export queue: Postgres**, not SQS. Job status **needs a table anyway**.
 
 </details>
