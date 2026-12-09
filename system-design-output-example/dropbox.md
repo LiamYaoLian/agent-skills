@@ -2,8 +2,31 @@
 
 A file hosting service: users store files in the cloud and have them synced across their devices.
 
-## Key Decisions
-Review these first; the rest of the doc supports them. Folded blocks hold edge cases and routine choices.
+## 1. Functional Requirements
+- **FR1** A user **uploads** a file from a desktop or mobile app, up to **50 GB**.
+- **FR2** A user **downloads** a file from any device.
+- **FR3** A user's desktop devices **sync automatically**: a change on one device appears on the others.
+- **Out of scope:** a web (browser) client, sharing files and folders, public links, teams, real-time co-editing, search, previews, version-history UI, quotas and billing, LAN sync, background sync on mobile.
+
+## 2. Non-Functional Requirements
+
+**Always required**
+| Requirement | Target |
+|---|---|
+| **Consistency vs. availability** | **Commit (FR1, FR3 writes): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later; a stale replica never accepts a write. **Download metadata (FR2): AP**, read from replicas (a committed version never changes). **Sync to other devices (FR3): eventual.** |
+| **Performance** | Metadata API: p99 **< 200 ms** (commits **< 300 ms** for files ≤ 100 MB). Sync: other online desktop devices start downloading a change within **10 s** at p99. Transfers: use the client's full bandwidth and send only changed chunks. |
+
+**Picked**
+| Requirement | Target |
+|---|---|
+| **Durability** | **No committed version lost**: S3's 11 nines for chunks, RPO 0 for metadata, no chunk deleted while a version uses it. |
+| **Correctness** | **Never a lost edit**: a stale `base_version` becomes a conflicted copy. **Atomic commits**, so no half-written files; all devices converge. |
+| **Low cost** | Storage (~2 EB) **under half the S3 Standard price**. |
+
+**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived URLs for one chunk), audit (no regulatory need), fairness (rate limits at the gateway).
+
+## 3. Key Decisions
+The rest of the doc supports these. Folded blocks hold edge cases and routine choices.
 
 | # | Hard problem | Decision | Rejected | Cost we accept |
 |---|---|---|---|---|
@@ -14,42 +37,19 @@ Review these first; the rest of the doc supports them. Folded blocks hold edge c
 | 5 | Versions share chunks, so deleting the wrong one destroys files. | **Refcounts updated in the commit transaction**; cleanup takes the same row lock and waits 7 days. | Dedup across users (refcounts would span shards) | Unused chunks are paid for a little longer |
 | 6 | ~0.7 PB of metadata that must commit atomically. | **Shard Postgres by user**, so every commit stays on one shard. | DynamoDB, Cassandra, Spanner-like | Sharing between users, if added, would cross shards |
 
-## 1. Functional Requirements
-- **FR1** A user uploads a file from a desktop or mobile app, up to 50 GB.
-- **FR2** A user downloads a file from any device.
-- **FR3** A user's desktop devices sync automatically: a change on one device appears on the others.
-- **Out of scope:** a web (browser) client, sharing files and folders, public links, teams, real-time co-editing, search, previews, version-history UI, quotas and billing, LAN sync, background sync on mobile.
-
-## 2. Non-Functional Requirements
-
-**Always required**
-| Requirement | Target |
-|---|---|
-| **Consistency vs. availability** | **Commit (FR1, FR3 writes): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later; a stale replica never accepts a write. **Download metadata (FR2): AP**, read from replicas (a committed version never changes). **Sync to other devices (FR3): eventual.** |
-| **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed chunks. |
-
-**Picked**
-| Requirement | Target |
-|---|---|
-| **Durability** | No committed version lost: S3's 11 nines for chunks, RPO 0 for metadata, no chunk deleted while a version uses it. |
-| **Correctness** | Atomic commits; a stale `base_version` becomes a conflicted copy, never a lost edit; no half-written files; all devices converge. |
-| **Low cost** | Storage (~2 EB) under half the S3 Standard price. |
-
-**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived URLs for one chunk), audit (no regulatory need), fairness (rate limits at the gateway).
-
-## 3. Constraints
+## 4. Constraints
 - **Traffic:**
-  - 500M users, 100M DAU; ~100M desktop devices connected at peak.
+  - 500M users, 100M DAU; **~100M desktop devices connected** at peak.
   - Commits (writes): 200M/day, ~2.3k/s average, ~7k/s peak.
-  - File downloads: 500M/day, ~6k/s average, ~18k/s peak. Other metadata reads (listings, changes): 2B/day, ~23k/s average, ~70k/s peak.
+  - File downloads: 500M/day, ~6k/s average, **~18k/s peak**. Other metadata reads (listings, changes): 2B/day, ~23k/s average, ~70k/s peak.
 - **Data:**
-  - ~2,000 files and ~4 GB per user (average file ~2 MB); files up to 50 GB.
-  - Content-defined chunks average ~1 MB (min 256 KB, max 8 MB); a 50 GB file is ~50k chunks.
+  - **~2,000 files** and **~4 GB** per user (average file ~2 MB); files up to 50 GB.
+  - Content-defined chunks average ~1 MB (min 256 KB, max 8 MB); a 50 GB file is **~50k chunks**.
   - Deleted files and old versions are kept 30 days; current files until the user deletes them.
-- **Growth:** 10× peak traffic and connected devices, 5× stored data (5 years), without a redesign.
+- **Growth:** **10×** peak traffic and connected devices, **5×** stored data (5 years), without a redesign.
 - **Fixed limits:** runs on AWS with S3 for file content; clients for Windows, macOS, Linux, iOS and Android.
 
-## 4. API
+## 5. API
 **Upload and commit (FR1)**
 - `POST /chunks/upload-urls {chunk_hashes} -> {missing:[{chunk_hash, upload_url // presigned S3 PUT}]}`
 - `PUT <upload_url>`: one chunk, straight to S3.
@@ -74,7 +74,7 @@ Review these first; the rest of the doc supports them. Folded blocks hold edge c
 
 </details>
 
-## 5. Database Schema
+## 6. Database Schema
 | Store / table | Fields |
 |---|---|
 | Postgres `change_counters` | user_id (PK, shard key), next_seq, purged_through_seq (highest `last_seq` among purged tombstones) |
@@ -83,7 +83,7 @@ Review these first; the rest of the doc supports them. Folded blocks hold edge c
 | Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (committed versions that list it), uploaded_at (null until its upload lands), zero_since (when refcount last became 0, or an upload last asked for it) |
 | S3 `chunks/{user_id}/{sha256}` | one chunk; Intelligent-Tiering; versioning on, deleted objects recoverable for 30 days |
 
-## 6. High-Level Architecture
+## 7. High-Level Architecture
 ```mermaid
 flowchart LR
   D[Client<br/>file watcher, chunker,<br/>local database] --> GW[API Gateway<br/>auth, rate limit]
@@ -101,7 +101,7 @@ flowchart LR
   CL --> S3
 ```
 
-## 7. How Each Functional Requirement Works
+## 8. How Each Functional Requirement Works
 The Metadata Service calls the User Service for the user's `shard_id` and routes to that shard.
 
 **FR1 Upload** (decisions 1, 2, 3)
@@ -163,7 +163,7 @@ sequenceDiagram
 
 </details>
 
-## 8. Deep Dive
+## 9. Deep Dive
 
 ### Component tech choices
 - **Metadata: Postgres sharded by user_id, not DynamoDB or Cassandra.** A commit changes the file, version, refcounts and `seq` together. DynamoDB transactions cap at 100 items (a 50 GB file touches ~50k chunks); Cassandra has no general multi-row transactions.
