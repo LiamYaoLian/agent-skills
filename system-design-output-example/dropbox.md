@@ -21,7 +21,7 @@
 | **Correctness** | **Never a lost edit**: a stale `base_version` becomes a conflicted copy. **Atomic commits**, so no half-written files; all devices converge. |
 | **Low cost** | Storage (~2 EB) **under half the S3 Standard price**. |
 
-**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived URLs for one chunk), audit (no regulatory need), fairness (rate limits at the gateway).
+**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived signed URLs), audit (no regulatory need), fairness (rate limits at the gateway).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
@@ -55,7 +55,7 @@ Assumed numbers, with expected growth already included.
 - `PUT /files/{path} {chunk_hashes, size, base_version // null for a new file} -> {file_id, version, seq}`: the commit. **409 if `base_version` isn't the latest**; 400 `{missing_chunks}` if a chunk isn't in S3.
 
 **Download (FR2)**
-- `GET /files/{file_id}/versions/{version}/chunks?page=0 -> {size, chunk_count, chunks:[{chunk_hash, download_url // CDN signed URL}]}`
+- `GET /files/{file_id}/versions/{version}/chunks?page=0 -> {size, chunk_count, chunk_hashes, cdn_base_url, cdn_signature // one for all the user's chunks}`
 
 **Sync (FR3)**
 - `GET /changes?cursor -> {entries:[{seq, file_id, path, version, deleted}], cursor, has_more}`: the **current state** of each file changed after the cursor, in `seq` order. `cursor=0` lists every file.
@@ -69,7 +69,7 @@ Assumed numbers, with expected growth already included.
 - **Batch:** `POST /files:batch {ops:[put | delete | move] // up to 100} -> {results:[{file_id, version, seq}]}`. **One transaction**, for sync bursts and folder renames (a folder is only a path prefix, so each file in it moves). **One failing op rejects the batch.**
 - **Paging chunk lists:** **page numbers** (1,000 per page), since a version never changes and pages can be fetched in parallel.
 - **Paging `/changes`:** **a cursor** (up to 1,000 entries), since a file that changes during paging moves to a higher `seq` and shows up again, **never skipped**.
-- **Access:** signed bearer token on every call; another user's `file_id` gets **404**. Upload URLs last 15 min and accept **only bytes with that SHA-256**; download URLs last 5 min.
+- **Access:** signed bearer token on every call; another user's `file_id` gets **404**. Upload URLs last 15 min and accept **only bytes with that SHA-256**. A CDN signature covers **only that user's chunks** and lasts 5 min; a longer download asks for a new one.
 
 </details>
 
@@ -92,7 +92,7 @@ flowchart LR
   D -->|presigned PUT| S3[(S3 chunks)]
   S3 -.->|PUT events via SQS<br/>set uploaded_at| MS
   D -->|signed GET| CDN[CDN<br/>caches chunks by hash]
-  CDN --> S3
+  CDN -->|cache miss| S3
   MS -->|publish after commit| R[(Redis sharded pub/sub<br/>one channel per user)]
   R --> NS[Notification Service<br/>holds SSE connections]
   NS --> D
@@ -125,8 +125,8 @@ The Metadata Service calls the User Service for the user's `shard_id` and routes
 </details>
 
 **FR2 Download**
-1. **List:** the Metadata Service returns the version's chunk list with **CDN signed URLs**. It reads **a replica**, or the primary if that version hasn't replicated yet.
-2. **Fetch:** the client **skips chunks it already has**, downloads the rest 4 at a time, and verifies each SHA-256.
+1. **List:** the Metadata Service returns the version's chunk hashes and **one CDN signature**, which it computes itself without calling the CDN. It reads **a replica**, or the primary if that version hasn't replicated yet.
+2. **Fetch:** the client **skips chunks it already has**, builds the URLs of the rest from their hashes, downloads them from the CDN 4 at a time, and verifies each SHA-256. The CDN **gets any chunk it hasn't cached from S3**.
 3. **Replace:** it writes a **temp file, then renames it into place**, so no one opens a half-written file.
 
 **FR3 Sync** (decisions 3, 4)
@@ -177,7 +177,7 @@ Postgres, direct-to-S3 uploads and push-then-pull sync are decisions 2, 4 and 6.
 <summary>Routine choices: S3, CDN, Redis, SSE</summary>
 
 - **File content: S3**, not our own storage. Our own would cost less at exabytes but **takes years to build**.
-- **Downloads: CDN**, not S3 directly. Chunks never change, so they **cache well**, and CDN egress is **cheaper** at this volume.
+- **Downloads: CDN**, not S3 directly. At this volume, **egress costs less than half as much** (about $0.02 vs $0.05 per GB at US list prices), even on a cache miss, since S3 to CloudFront is free. Few chunks are cached for long: only their owner's devices download them.
 - **Nudge delivery: Redis pub/sub**, not CDC to Kafka. Kafka would guarantee **delivery that nudges don't need**.
 - **Push to devices: SSE**, not WebSockets. Traffic is **one-way**.
 
@@ -219,8 +219,9 @@ The main risk is **two devices changing the same file**; the `base_version` chec
 - **Not chosen: dedup across users.** Anyone who knows a chunk's hash **could claim its content**, and refcounts would **span shards**.
 
 ### Performance
-Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targets. Two more things are needed:
+Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targets. Three more things are needed:
 - **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs). Instead, **S3 reports each upload as it lands**, and we record it in `uploaded_at`.
+- **Signing every chunk URL** would take ~0.5 s of CPU per page of 1,000 (~0.5 ms each, estimated): **one signature covers all the user's chunks** instead. If it leaks, it exposes them for 5 min, but only to someone who knows their hashes.
 - **Download reads on the primary** (~18k/s peak) would compete with commits, so **replicas serve them**.
 
 ### Scalability (decisions 4, 6)
