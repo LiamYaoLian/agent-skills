@@ -132,11 +132,28 @@ sequenceDiagram
 
 ### Component tech choices
 - **Metadata: sharded Postgres (by user_id), not DynamoDB or Cassandra.** A commit updates the file, its version, chunk refcounts and the change counter atomically. With all of a user's rows on one shard, that is one local transaction; DynamoDB transactions cap at 100 items (one 50 GB file touches ~50k chunks), and Cassandra has no multi-row transactions. `shard_id` comes from the User Service, not a local directory table.
-- **File content: S3 by content-defined chunk, not whole files, fixed-size blocks, or our own storage.** Chunks give resumable uploads and delta sync that survives inserts (fixed 1 MB blocks would rewrite every later block after a mid-file insert). Average ~1 MB keeps metadata lists manageable (~50k hashes for 50 GB) while still transferring little on a small edit. Our own storage system would cost less at exabytes, but it takes years to build; revisit at 5×.
+- **File content: S3 by content-defined chunk, not whole files, fixed-size blocks, or our own storage.** (Against whole files, see the next section.) Chunks give resumable uploads and delta sync that survives inserts (fixed 1 MB blocks would rewrite every later block after a mid-file insert). Average ~1 MB keeps metadata lists manageable (~50k hashes for 50 GB) while still transferring little on a small edit. Our own storage system would cost less at exabytes, but it takes years to build; revisit at 5×.
 - **Chunk uploads: presigned S3 PUTs, not a proxy (block server).** A proxy would carry the ~14 GB/s peak upload twice, in from clients and out to S3 (~28 GB/s, ~280 GB/s at 10×), while presigned URLs keep our servers off the data path; the URLs come in one batched `POST /chunks/upload-urls`, so small chunks add no round trips, and S3 checks each chunk's SHA-256. A proxy pays off only once the server must see the bytes: cross-user dedup (proof the client has the content), packing small chunks into larger objects, or our own storage at 5×.
 - **Chunk downloads: CDN, not S3 directly.** Chunks never change, so they cache forever, and CDN egress costs less than S3's at this volume.
 - **Change feed: CDC to Kafka, not publishing from the commit path.** A crash between commit and publish would lose the event; CDC reads committed rows from the database log.
 - **Device nudges: SSE plus Redis sharded pub/sub, not polling or WebSockets.** 100M devices polling every 30 s would be ~3M requests/s and still 30 s late. Traffic is one-way, so WebSockets add nothing.
+
+### Chunk-level metadata vs one object per file version
+Tracking chunks (`file_versions.chunk_hashes`, `user_chunks`) instead of storing each version as one S3 object is the design's biggest structural choice.
+
+| | Chunks (chosen) | One object per version |
+|---|---|---|
+| **Small edit to a 1 GB file** | Sends ~1 MB (the changed chunks); other devices download the same | Sends 1 GB, and every other device downloads 1 GB: ranged GETs don't help, since nothing says which byte ranges changed, and an insert shifts every later byte |
+| **Version history storage** | Versions share unchanged chunks: 10 small edits to a 1 GB file store ~1 GB + 10 MB | Each version is a full copy: ~11 GB |
+| **Copies, moves, re-uploads** | Chunks already held are skipped on upload and download | Full transfer, full extra copy |
+| **Resuming a 50 GB upload** | Ask which chunks are missing; no server-side session | S3 multipart upload works, but needs an upload ID per file and aborting abandoned uploads |
+| **Parallel and resumable transfer, integrity** | 4 chunks at a time, each verified by SHA-256 and retried alone | Roughly a tie: multipart parts upload in parallel, ranged GETs download in parallel and resume, and S3 can keep a checksum per part |
+| **Metadata size** | ~1T `user_chunks` rows plus a hash list per version: ~200 TB, roughly a third of the ~0.7 PB metadata (estimate) | One object key per version |
+| **Complexity** | Client chunker and local chunk index; refcounts and a GC with safety windows (Durability); a 50 GB commit locks ~50k chunk rows | Delete a version's object when it expires |
+| **Browser download** | The Download Service assembles chunks; Range needs `chunk_offsets` | Redirect to one signed URL; S3 serves Range itself |
+| **S3 requests** | ~2 PUTs for a 2 MB average file | 1 PUT per file |
+
+**Why chunks win here:** the product is sync, and its traffic is mostly repeated edits to files other devices already hold, so delta transfer and shared versions pay for the extra metadata and GC. **When whole files would win:** small, write-once files such as camera uploads, where chunking saves nothing. The design falls back to that case by itself: a file under ~1 MB is usually one chunk, so it costs one object and one hash, the same as a whole file.
 
 ### Durability (no committed version lost)
 - **Chunks:** S3 stores each object across 3+ AZs (11 nines). A commit checks every new chunk exists before it lands (FR1 step 4).
