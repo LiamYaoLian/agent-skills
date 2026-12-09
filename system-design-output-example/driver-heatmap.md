@@ -34,7 +34,7 @@
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
 | 1 | A driver sends ~15 updates a minute and may cross several cells. | Count each driver **once per minute, in their last cell**. | Counting updates: ~15× too high. Counting a driver in every cell they touched: the map shows more drivers than exist. | A cell a driver only passed through doesn't show them |
-| 2 | 200k viewers look at different viewports, and all need each new minute within 15 s. | Precompute **one frame per tile per minute** (the driver count of each non-empty cell). **Every Live Service node holds all frames** of the last 20 minutes in memory. | Counting raw updates on read: ~300M rows per 20 minutes. One result per viewport: 200k to build every minute. Redis for the last 20 minutes: it's only ~100 MB, and every node must receive each frame anyway to push it, so Redis would be one more copy to run. | Viewers also get cells just outside their view; a restarted node must reload before it takes traffic |
+| 2 | 200k viewers look at different viewports, and all need each new minute within 15 s. | Precompute **one frame per tile per minute** (the driver count of each non-empty cell). **Every Live Service node holds all frames** of the last 20 minutes in memory. | Counting raw updates on read: ~300M rows per 20 minutes. One result per viewport: 200k to build every minute (section 9 also compares cells and cities). Redis for the last 20 minutes: it's only ~100 MB, and every node must receive each frame anyway to push it, so Redis would be one more copy to run. | Viewers also get cells just outside their view; a restarted node must reload before it takes traffic |
 | 3 | Updates arrive late, so when is a minute finished? | Use the **server's receive time** and close the minute **5 s after it ends**. Later updates are dropped. | Device time: wrong clocks and updates buffered offline would keep minutes open. | A few late updates are lost |
 | 4 | After a crash, the same minute is counted and sent again, perhaps slightly differently. | A frame holds the tile's **full counts** and **replaces** any earlier copy, in memory and in storage. | Sending +1/−1 changes: a resend counts twice. Kafka transactions: readers wait up to 30 s for a commit, over the 15 s target. | The live map may briefly show a frame that is then corrected |
 | 5 | Supply history is useful for a year or more, but raw locations are personal data. | **Drop the driver ID when counting**, and keep only the counts long term. | Raw updates in S3, counted again by Spark: a year of every driver's movements in one place (~1.7 TB/day), and a second set of counting rules that could disagree with Flink's. | History can't be recounted after 24 h, or ever split into smaller cells |
@@ -198,6 +198,16 @@ Section 3 covers the frames, the in-memory Live Service and how resends are hand
 - **Export queue: Postgres**, not SQS. Job status **needs a table anyway**.
 
 </details>
+
+### Why tiles (decision 2)
+Cells are too small to send one by one, and viewports are all different. A tile is a fixed unit in between, so one frame serves everyone looking at that area.
+
+| One frame per | Frames per viewer per minute | Result |
+|---|---|---|
+| Cell | **~5k** for the largest city | Too many messages and subscriptions |
+| Viewport | 1 | Almost nothing is shared between viewers |
+| City | 1 | A viewer of a few streets gets the whole city |
+| **Tile** (chosen) | ~15–20 for the largest city | **Shared by its viewers**; moving the map sends only the new tiles |
 
 ### Availability: stale rather than blank
 The main risk is **Flink, the one component every frame passes through**.
