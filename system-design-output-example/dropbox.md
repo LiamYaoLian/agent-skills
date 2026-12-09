@@ -14,7 +14,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 | Requirement | Target |
 |---|---|
 | **Consistency vs. availability** | **Commit (FR1, FR3 writes): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later; a stale replica never accepts a write. **Download metadata (FR2): AP**, read from replicas (a committed version never changes). **Sync to other devices (FR3): eventual.** |
-| **Performance** | Metadata API: p99 **< 200 ms** (commits **< 300 ms** for files ≤ 100 MB). Sync: other online desktop devices start downloading a change within **10 s** at p99. Transfers: use the client's full bandwidth and send only changed chunks. |
+| **Performance** | API calls, not counting file transfer: p99 **< 200 ms**. Commit, once the chunks are uploaded: p99 **< 300 ms** for files up to 100 MB; larger files take longer, since a commit updates a row per chunk. Sync: other online desktop devices start downloading a change within **10 s** at p99. Transfers: use the client's full bandwidth and send only changed chunks. |
 
 **Picked**
 | Requirement | Target |
@@ -26,16 +26,16 @@ A file hosting service: users store files in the cloud and have them synced acro
 **Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived URLs for one chunk), audit (no regulatory need), fairness (rate limits at the gateway).
 
 ## 3. Key Decisions
-The rest of the doc supports these. Folded blocks hold edge cases and routine choices.
+The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
 
-| # | Hard problem | Decision | Rejected | Cost we accept |
+| # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
-| 1 | A small edit to a 1 GB file shouldn't move 1 GB. | Split files into **content-defined chunks** named by hash; send only new ones. | One object per version; fixed-size blocks | ~200 TB of chunk metadata (about a third of the total), plus #5 |
-| 2 | 50 GB uploads get interrupted, and no one may see half a file. | Bytes go **straight to S3**; the file changes only in **one atomic metadata commit**. | Upload proxy; upload sessions | Tracking which chunks reached S3 |
-| 3 | Two devices edit the same file, maybe offline. | **Optimistic check on `base_version`**: the loser becomes a conflicted copy. | Last writer wins; file locks | The user merges conflicts by hand |
-| 4 | 100M connected devices must see changes within 10 s and never miss one. | **Push a nudge, pull the data**: nudges may be lost; a per-user ordered feed (`seq`) may not. | Polling; changes inside the push | One user's commits run one at a time |
-| 5 | Versions share chunks, so deleting the wrong one destroys files. | **Refcounts updated in the commit transaction**; cleanup takes the same row lock and waits 7 days. | Dedup across users (refcounts would span shards) | Unused chunks are paid for a little longer |
-| 6 | ~0.7 PB of metadata that must commit atomically. | **Shard Postgres by user**, so every commit stays on one shard. | DynamoDB, Cassandra, Spanner-like | Sharing between users, if added, would cross shards |
+| 1 | A small edit to a 1 GB file shouldn't move 1 GB. | Split files into **content-defined chunks** named by hash; send only new ones. | One object per version: re-sends the whole file. Fixed-size blocks: an insert changes every later block. | ~200 TB of chunk metadata (about a third of the total), plus #5 |
+| 2 | 50 GB uploads get interrupted, and no one may see half a file. | Bytes go **straight to S3**; the file changes only in **one atomic metadata commit**. | Upload proxy: carries the ~14 GB/s peak (400 TB/day) twice, in and out. Upload sessions: more state for the same result. | Tracking which chunks reached S3 |
+| 3 | Two devices edit the same file, maybe offline. | **Optimistic check on `base_version`**: the loser becomes a conflicted copy. | Last writer wins: loses an edit. File locks: offline devices can't take them. | The user merges conflicts by hand |
+| 4 | 100M connected devices must see changes within 10 s and never miss one. | **Push a nudge, pull the data**: a nudge may be lost, but the feed it points to may not. The feed is each file's **current state, ordered by a per-user `seq`**. | Polling every 30 s: ~3M requests/s, and too slow. Changes inside the push: a lost push loses the change. A change log: an extra table of history that devices don't need. | One user's commits run one at a time |
+| 5 | Versions share chunks, so deleting the wrong one destroys files. | **Refcounts updated in the commit transaction**; cleanup takes the same row lock and waits 7 days. | Refcounts updated by background messages: a lost or repeated one makes the count wrong. Deleting at once: races with commits. | Unused chunks are paid for a little longer |
+| 6 | ~0.7 PB of metadata that must commit atomically. | **Shard Postgres by user**, so every commit stays on one shard. | DynamoDB: transactions cap at 100 items, and a 50 GB file touches ~50k chunks. Cassandra: no general multi-row transactions. Spanner-like: much higher cost per row. | Sharing between users, if added, would cross shards |
 
 ## 4. Constraints
 - **Traffic:**
@@ -172,17 +172,15 @@ sequenceDiagram
 ## 9. Deep Dive
 
 ### Component tech choices
-- **Metadata: Postgres sharded by user_id**, not DynamoDB or Cassandra. A commit changes the file, version, refcounts and `seq` together. DynamoDB transactions **cap at 100 items** (a 50 GB file touches ~50k chunks); Cassandra has **no general multi-row transactions**.
-- **Uploads: presigned S3 PUTs**, not a proxy. A proxy would carry the **~14 GB/s peak** (400 TB/day) **twice**, in and out. It pays off only if the server must see the bytes, e.g. for dedup across users.
-- **Nudges: Redis pub/sub and SSE**, not polling or CDC to Kafka. 100M devices polling every 30 s would be **~3M requests/s**. Kafka would guarantee **delivery that nudges don't need**.
+Postgres, direct-to-S3 uploads and push-then-pull sync are decisions 2, 4 and 6. The rest could be swapped without changing the design:
 
 <details>
-<summary>Routine choices: S3, CDN, change feed, SSE</summary>
+<summary>Routine choices: S3, CDN, Redis, SSE</summary>
 
 - **File content: S3**, not our own storage. Our own would cost less at exabytes but takes years to build; **revisit at 5×**.
 - **Downloads: CDN**, not S3 directly. Chunks never change, so they **cache well**, and CDN egress is **cheaper** at this volume.
-- **Change feed: `files` ordered by `last_seq`**, not a change log. Devices need each file's **current state**, not its history.
-- **Push: SSE**, not WebSockets. Traffic is **one-way**.
+- **Nudge delivery: Redis pub/sub**, not CDC to Kafka. Kafka would guarantee **delivery that nudges don't need**.
+- **Push to devices: SSE**, not WebSockets. Traffic is **one-way**.
 
 </details>
 
@@ -195,7 +193,7 @@ sequenceDiagram
 | **Metadata** | **~200 TB more** (chunk rows and hash lists), about a third of the total | One object key per version |
 | **Complexity** | Client chunker, **refcounts, chunk cleanup**; a 50 GB commit locks **~50k rows** | Delete the object when the version expires |
 
-Chunks win because **sync traffic is mostly small edits** to files other devices already hold. With fixed-size blocks instead, an insert mid-file would change every later block. Whole files would win for **write-once data** such as camera uploads, but a file under ~1 MB is usually a single chunk, so it costs about the same either way.
+Chunks win because **sync traffic is mostly small edits** to files other devices already hold. Whole files would win for **write-once data** such as camera uploads, but a file under ~1 MB is usually a single chunk, so it costs about the same either way.
 
 ### Durability: no committed version lost (decision 5)
 The main risk is **our own cleanup deleting a chunk that's still in use**. Three things prevent it:
@@ -208,12 +206,12 @@ The main risk is **our own cleanup deleting a chunk that's still in use**. Three
 **Metadata** has a **synchronous replica** in another AZ and point-in-time restore.
 
 ### Correctness: no lost edits, no partial files (decisions 2, 3, 4)
+The main risk is **two devices changing the same file**; the `base_version` check settles it (decision 3). Atomic commits prevent partial files (decision 2), and `/changes` covers lost nudges (decision 4). Two subtler cases remain:
+
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Two devices edit the same file.** | The second commit gets 409 and becomes a **conflicted copy**. A delete that races an edit also gets 409, so **the edit wins**. | Last writer wins: loses an edit. File locks: offline devices can't take them. |
 | **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | `next_seq` is a row **locked until the commit ends**, so `seq` follows commit order. | A database sequence: numbers can commit out of order. |
-| **A nudge is lost.** | Nudges carry no data; **`/changes` is the source of truth**. | Changes inside the nudge: a lost one would lose the change. |
-| **An upload is interrupted.** | **Nothing is visible until the commit**, and `user_chunks` records what landed. | Upload sessions with heartbeats: more state for the same result. |
+| **One device deletes a file another just edited.** | The delete carries `base_version` too, so it gets 409 and **the edit wins**. | Delete always wins: loses the edit. |
 
 ### Low cost: storage under half of S3 Standard
 ~2 EB (500M users × 4 GB) is ~$40M/month at S3 Standard prices.
@@ -229,7 +227,7 @@ Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targ
 ### Scalability: 10× traffic, 5× data (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. A Spanner-like database: no resharding, but a much higher cost per row. |
+| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
 | **Connections:** ~100M now, ~1B at 10×. | ~100k per **Notification Service** instance (~10k instances at 10×); **Redis** holds ~100 GB of subscriptions. After a Redis failover, devices are told to **call `/changes`**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
 | **One busy user** (100k files at once). | Commits **queue on the user's `next_seq` lock**, ~5 ms each; **batches of 100** make it ~5 s in total. Each device gets at most **one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
 
