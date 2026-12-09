@@ -79,24 +79,40 @@ Assumed numbers for one facility, with expected growth already included.
 
 ## 7. High-Level Architecture
 ```mermaid
-flowchart LR
-  AC[Aircraft] --> GS[Ground stations<br/>other team]
-  GS -->|gRPC| IN[Ingest, 2 instances<br/>validates reports,<br/>adds heartbeats]
-  IN --> K[(Kafka<br/>position_reports)]
-  K --> AS[Airspace Service, 2 instances<br/>live positions in memory,<br/>conflict checks every second]
-  AS -->|SSE: snapshot, then updates| SC[Controller screens]
-  K --> HW[History Writer]
-  HW --> PG[(Postgres + TimescaleDB<br/>tracks, plans, zones, alerts)]
-  AS -.->|saves alerts in the background| PG
-  FP[Flight plan system<br/>other team] --> FS[Flight Service<br/>lookups, intervals]
+flowchart TB
+  GS(["<b>Ground stations</b><br/>external, relay aircraft reports"])
+  IN["<b>Ingest Service</b><br/>validates reports"]
+  K[("<b>Kafka</b><br/>position reports")]
+  AS["<b>Airspace Service</b><br/>live positions,<br/>conflict checks"]
+  CL(["<b>Client</b>"])
+  HW["<b>History Writer</b><br/>stores tracks"]
+  PG[("<b>Postgres</b><br/>tracks, plans,<br/>zones, alerts")]
+  FS["<b>Flight Service</b><br/>lookups, report intervals"]
+  FP(["<b>Flight plan system</b><br/>external"])
+
+  GS --> IN --> K
+  K --> AS -->|positions, alerts| CL
+  K --> HW --> PG
+  AS -.->|saves alerts| PG
+  CL -->|looks up a flight| FS
+  FP -->|flight plans| FS
   FS --> PG
-  SC --> FS
+
+  classDef external fill:#eeeeee,stroke:#888888,color:#222222
+  classDef client fill:#dcfce7,stroke:#16a34a,color:#222222
+  classDef service fill:#dbeafe,stroke:#3b82f6,color:#222222
+  classDef store fill:#fef3c7,stroke:#d97706,color:#222222
+  class GS,FP external
+  class CL client
+  class IN,AS,HW,FS service
+  class K,PG store
 ```
+Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned by other teams.
 
 ## 8. How Each Functional Requirement Works
 **FR1 Report positions** (decision 3)
-1. **Receive:** ground stations stream reports to Ingest, which drops invalid ones, including any with a `report_time` over 2 s ahead or 10 s behind.
-2. **Publish:** Ingest writes the rest to Kafka, plus **a heartbeat for each station message**, even an empty one.
+1. **Receive:** ground stations stream reports to the Ingest Service, which drops invalid ones, including any with a `report_time` over 2 s ahead or 10 s behind.
+2. **Publish:** it writes the rest to Kafka, plus **a heartbeat for each station message**, even an empty one.
 3. **Configure:** a supervisor's `PUT` updates the interval in `zones`, and the ground station team passes it on to aircraft.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
@@ -133,7 +149,7 @@ In-memory positions and keeping the database off the live path are decision 2. T
 <details>
 <summary>Routine choices: Kafka, TimescaleDB, SSE, gRPC</summary>
 
-- **Stream: Kafka**, not direct calls from Ingest. A restarted instance can **replay what it missed**, and a slow History Writer doesn't hold up the screens.
+- **Stream: Kafka**, not direct calls from the Ingest Service. A restarted instance can **replay what it missed**, and a slow History Writer doesn't hold up the screens.
 - **Tracks: TimescaleDB**, not Cassandra. It's a Postgres extension, so there's **one database to run**, and dropping old hours is cheap.
 - **Push: SSE**, not WebSocket. Every screen gets the same data, so traffic is **one-way**.
 - **Reports: gRPC**, not WebSocket. Both ends are servers owned by different teams, and gRPC gives them **a typed contract**.
@@ -155,7 +171,7 @@ The main risk is **a screen that looks normal but is out of date**. Heartbeats c
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **An Airspace Service instance crashes or hangs.** | Its screens **reconnect to the other instance**, which already has everything in memory. (If an Ingest instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | A standby that loads state on failover: a longer gap. |
+| **An Airspace Service instance crashes or hangs.** | Its screens **reconnect to the other instance**, which already has everything in memory. (If an Ingest Service instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | A standby that loads state on failover: a longer gap. |
 | **The same bad report crashes both instances**, since both read it. | **Each report is handled in isolation**: one that fails is skipped and counted. Page on the first. | Restart and retry: it crashes on the same report again. |
 | **One ground station goes silent.** | Screens list it in **`silent_stations`**. Aircraft no other station hears show as `estimated`, then `lost`. Page after 10 s. | Hiding silent aircraft: they're still in the air. |
 | **Postgres is down.** | **Positions and alerts continue**; lookups and interval changes fail. Afterwards, the History Writer catches up from Kafka, and alerts held in memory are saved. Warn when it's over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
