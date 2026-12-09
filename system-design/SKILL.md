@@ -10,6 +10,7 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 **Choose the simplest design that meets the requirements.** Start from the naive design, and add a service, store, copy or mechanism only if a requirement or a section 4 number fails without it.
 - **Don't invent the need for it.** If the user gives no scale, assume the smallest scope that is realistic for that system: one facility for air traffic control, not the whole country (but all users for Dropbox). Likewise, don't set targets stricter than the system needs.
 - **Larger scope is a footnote:** say what it would add (more regions, a second full copy) in a line or two at the end of Scalability, and don't design it.
+- **Use a queue where a direct write falls short:** to absorb bursts, replay what was missed, hand off slow work, or feed several consumers a heavy stream. Two readers alone don't justify one: a few alerts, of which screens need only the current ones, can go straight to the cache the screens already read and to the database, with no topic or writer service in between.
 - **Merge services that do the same job, but not queue consumers that do different ones** (live display, conflict checks, storage), even at low traffic: kept separate, each reads at its own pace, and one that is slow or crashes doesn't stop the others.
 
 **Be brief and clear.**
@@ -70,10 +71,12 @@ One line per endpoint, mapped to its FR, as `METHOD /path?params -> response`: g
 One table with a row per persistent store and entity (not tokens in a URL or in-memory state), named together (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Add a storage setting (format, partitioning, TTL) only when a design decision depends on it (e.g. Parquet, because reconciliation scans columns); leave out partition counts, replication factors and the like.
 
 ## 7. High-Level Architecture
-A Mermaid `flowchart` showing the client, gateways, services, queues, caches, stores and external systems. A reader should see the names first:
+A Mermaid `flowchart` showing the client, gateways, services, queues, caches, stores and the external systems a main flow goes through. A reader should see the names first:
 - **Each node is a bold name, then its role in 2–5 words on the next line:** `AS["<b>Airspace Service</b><br/>live positions, conflict checks"]`. Leave out instance counts, protocols, intervals and mechanisms; other sections have them. Use the same names in the text.
 - **Color by kind** with `classDef` (client, our services, stores, external systems), with a one-line legend below. Call the client `Client`, and write "external" on systems other teams own.
 - **Label an arrow** only if what it carries isn't obvious. Use `flowchart TB` if left to right would be more than about 5 nodes wide, since GitHub shrinks wide diagrams until the text is hard to read.
+
+If an external system only supplies data the design reads, such as flight plans loaded into a table, leave it out of the diagram and say where the data comes from in a one-line assumption in section 1.
 
 No list describing the components: section 8 explains them.
 
@@ -94,7 +97,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 
 ## Before you finish
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
-1. **Simplicity:** try removing or merging each service, store, copy and mechanism. If the requirements are still met, leave it out.
+1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met, leave it out.
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
 3. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
 4. **Clarity:** a newcomer could follow every name and step.
