@@ -1,7 +1,5 @@
 # Dropbox Design Doc
 
-A file hosting service: users store files in the cloud and have them synced across their devices.
-
 ## 1. Functional Requirements
 - **FR1** A user **uploads** a file from a desktop or mobile app, up to **50 GB**.
 - **FR2** A user **downloads** a file from any device.
@@ -14,7 +12,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 | Requirement | Target |
 |---|---|
 | **Consistency vs. availability** | **Commit (FR1, FR3 writes): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later; a stale replica never accepts a write. **Download metadata (FR2): AP**, read from replicas (a committed version never changes). **Sync to other devices (FR3): eventual.** |
-| **Performance** | API calls, not counting file transfer: p99 **< 200 ms**. Commit, once the chunks are uploaded: p99 **< 300 ms** for files up to 100 MB; larger files take longer, since a commit updates a row per chunk. Sync: other online desktop devices start downloading a change within **10 s** at p99. Transfers: use the client's full bandwidth and send only changed chunks. |
+| **Performance** | Commit (after the chunks are uploaded): p99 **< 300 ms** for files up to 100 MB; larger files take longer, since a commit updates a row per chunk. All other API calls: p99 **< 200 ms**. Sync: other online desktop devices start downloading a change within **10 s** at p99. File transfers (not in the API numbers): use the client's full bandwidth and send only changed chunks. |
 
 **Picked**
 | Requirement | Target |
@@ -38,6 +36,8 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | 6 | ~0.7 PB of metadata that must commit atomically. | **Shard Postgres by user**, so every commit stays on one shard. | DynamoDB: transactions cap at 100 items, and a 50 GB file touches ~50k chunks. Cassandra: no general multi-row transactions. Spanner-like: much higher cost per row. | Sharing between users, if added, would cross shards |
 
 ## 4. Constraints
+Assumed numbers, with expected growth already included.
+
 - **Traffic:**
   - 500M users, 100M DAU; **~100M desktop devices connected** at peak.
   - Commits (writes): 200M/day, ~2.3k/s average, ~7k/s peak.
@@ -46,7 +46,6 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
   - **~2,000 files** and **~4 GB** per user (average file ~2 MB); files up to 50 GB.
   - Content-defined chunks average ~1 MB (min 256 KB, max 8 MB); a 50 GB file is **~50k chunks**.
   - Deleted files and old versions are kept 30 days; current files until the user deletes them.
-- **Growth:** **10×** peak traffic and connected devices, **5×** stored data (5 years), without a redesign.
 - **Fixed limits:** runs on AWS with S3 for file content; clients for Windows, macOS, Linux, iOS and Android.
 
 ## 5. API
@@ -177,7 +176,7 @@ Postgres, direct-to-S3 uploads and push-then-pull sync are decisions 2, 4 and 6.
 <details>
 <summary>Routine choices: S3, CDN, Redis, SSE</summary>
 
-- **File content: S3**, not our own storage. Our own would cost less at exabytes but takes years to build; **revisit at 5×**.
+- **File content: S3**, not our own storage. Our own would cost less at exabytes but **takes years to build**.
 - **Downloads: CDN**, not S3 directly. Chunks never change, so they **cache well**, and CDN egress is **cheaper** at this volume.
 - **Nudge delivery: Redis pub/sub**, not CDC to Kafka. Kafka would guarantee **delivery that nudges don't need**.
 - **Push to devices: SSE**, not WebSockets. Traffic is **one-way**.
@@ -224,11 +223,11 @@ Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targ
 - **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs). Instead, **S3 reports each upload as it lands**, and we record it in `uploaded_at`.
 - **Download reads on the primary** (~18k/s peak) would compete with commits, so **replicas serve them**.
 
-### Scalability: 10× traffic, 5× data (decisions 4, 6)
+### Scalability (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×. Each user's shard is looked up, not computed, so **users can move to a new shard one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
-| **Connections:** ~100M now, ~1B at 10×. | **Any instance can serve any device**, so we just add instances (~100k connections each, ~10k instances at 10×). Each subscribes in Redis to its users' channels (~100 GB in total at 10×). A Redis failover can lose nudges, so **devices then check `/changes` themselves**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
+| **Metadata size:** ~0.7 PB (1T files, ~1.2T versions, ~1T chunk rows). | ~350 shards of 2 TB. Each user's shard is looked up, not computed, so **users can move to a new shard one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
+| **Connections:** ~100M at peak. | **Any instance can serve any device**, so we just add instances (~100k connections each, so ~1,000 instances). Each subscribes in Redis to its users' channels (~10 GB in total). A Redis failover can lose nudges, so **devices then check `/changes` themselves**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
 | **One busy user** (100k files at once). | One user's commits run one at a time, since each takes the next `seq` from the same row (~5 ms each, so ~8 min for 100k). **Committing 100 files at once** cuts that to ~5 s. Their other devices get **at most one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
 
-The rest scales out: stateless services, Redis publishes (~70k/s at 10×), and CDN egress (~1 PB/day now, ~10 PB/day at 10×, at negotiated rates).
+The rest scales out: stateless services, Redis publishes (~7k/s at peak), and CDN egress (~1 PB/day).
