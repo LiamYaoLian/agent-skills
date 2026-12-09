@@ -116,7 +116,7 @@ flowchart TB
   HS --> CH
   HS --> PG
   CH -->|export files| S3
-  S3 -->|download| C
+  C -->|download| S3
 
   classDef client fill:#dbeafe,stroke:#2563eb,color:#111
   classDef service fill:#dcfce7,stroke:#16a34a,color:#111
