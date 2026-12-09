@@ -172,17 +172,17 @@ sequenceDiagram
 ## 9. Deep Dive
 
 ### Component tech choices
-- **Metadata: Postgres sharded by user_id, not DynamoDB or Cassandra.** A commit changes the file, version, refcounts and `seq` together. DynamoDB transactions cap at 100 items (a 50 GB file touches ~50k chunks); Cassandra has no general multi-row transactions.
-- **Uploads: presigned S3 PUTs, not a proxy.** A proxy would carry the ~14 GB/s peak (400 TB/day) twice, in and out. It pays off only if the server must see the bytes, e.g. for dedup across users.
-- **Nudges: Redis pub/sub and SSE, not polling or CDC to Kafka.** 100M devices polling every 30 s would be ~3M requests/s. Kafka would guarantee delivery that nudges don't need.
+- **Metadata: Postgres sharded by user_id**, not DynamoDB or Cassandra. A commit changes the file, version, refcounts and `seq` together. DynamoDB transactions **cap at 100 items** (a 50 GB file touches ~50k chunks); Cassandra has **no general multi-row transactions**.
+- **Uploads: presigned S3 PUTs**, not a proxy. A proxy would carry the **~14 GB/s peak** (400 TB/day) **twice**, in and out. It pays off only if the server must see the bytes, e.g. for dedup across users.
+- **Nudges: Redis pub/sub and SSE**, not polling or CDC to Kafka. 100M devices polling every 30 s would be **~3M requests/s**. Kafka would guarantee **delivery that nudges don't need**.
 
 <details>
 <summary>Routine choices: S3, CDN, change feed, SSE</summary>
 
-- **File content: S3, not our own storage.** Our own would cost less at exabytes but takes years to build; **revisit at 5×**.
-- **Downloads: CDN, not S3 directly.** Chunks never change, so they cache well, and CDN egress is cheaper at this volume.
-- **Change feed: `files` ordered by `last_seq`, not a change log.** Devices need each file's current state, not its history.
-- **SSE, not WebSockets.** Traffic is one-way.
+- **File content: S3**, not our own storage. Our own would cost less at exabytes but takes years to build; **revisit at 5×**.
+- **Downloads: CDN**, not S3 directly. Chunks never change, so they **cache well**, and CDN egress is **cheaper** at this volume.
+- **Change feed: `files` ordered by `last_seq`**, not a change log. Devices need each file's **current state**, not its history.
+- **Push: SSE**, not WebSockets. Traffic is **one-way**.
 
 </details>
 
@@ -190,45 +190,47 @@ sequenceDiagram
 | | Chunks (chosen) | One object per version |
 |---|---|---|
 | **Small edit to a 1 GB file** | **~1 MB** up, ~1 MB down per device | **1 GB** up, 1 GB down per device; ranged GETs don't help, since nothing says which bytes changed |
-| **10 small edits kept as versions** | ~1 GB + 10 MB | ~11 GB |
+| **10 small edits kept as versions** | **~1 GB** + 10 MB | **~11 GB** |
 | **Parallel, resumable transfer** | Yes, with no upload session | Yes, with S3 multipart uploads and ranged GETs |
-| **Metadata** | ~200 TB more (chunk rows and hash lists), about a third of the total | One object key per version |
-| **Complexity** | Client chunker, refcounts, chunk cleanup; a 50 GB commit locks ~50k rows | Delete the object when the version expires |
+| **Metadata** | **~200 TB more** (chunk rows and hash lists), about a third of the total | One object key per version |
+| **Complexity** | Client chunker, **refcounts, chunk cleanup**; a 50 GB commit locks **~50k rows** | Delete the object when the version expires |
 
-**Chunks win because sync traffic is mostly small edits to files other devices already hold.** With fixed-size blocks instead, an insert mid-file would change every later block. Whole files would win for write-once data such as camera uploads, but a file under ~1 MB is usually a single chunk, so it costs about the same either way.
+Chunks win because **sync traffic is mostly small edits** to files other devices already hold. With fixed-size blocks instead, an insert mid-file would change every later block. Whole files would win for **write-once data** such as camera uploads, but a file under ~1 MB is usually a single chunk, so it costs about the same either way.
 
 ### Durability: no committed version lost (decision 5)
-**The main risk is our own cleanup deleting a chunk that's still in use.** Three things prevent it:
-1. **Counts match versions.** `refcount` goes up in the transaction that commits a version and down in the one that deletes it (30 days after it was superseded or its file was deleted).
+The main risk is **our own cleanup deleting a chunk that's still in use**. Three things prevent it:
+1. **Counts match versions.** `refcount` goes up **in the transaction that commits a version** and down in the one that deletes it (**30 days** after it was superseded or its file was deleted).
 2. **Cleanup and commits take the same `user_chunks` row lock,** so a chunk can't be deleted while a commit starts using it.
-3. **Nothing is deleted right away.** Cleanup requires `refcount = 0`, `zero_since` over 7 days old, and no S3 write in 7 days; S3 versioning then allows undo for 30 days.
+3. **Nothing is deleted right away.** Cleanup requires `refcount = 0`, `zero_since` over **7 days** old, and no S3 write in 7 days; S3 versioning then allows **undo for 30 days**.
 
-**How we find out:** a daily audit checks that the chunks of 1M random versions exist and recomputes refcounts for 10k users; any mismatch pages. **Metadata** has a synchronous replica in another AZ and point-in-time restore.
+**How we find out:** a **daily audit** checks that the chunks of 1M random versions exist and recomputes refcounts for 10k users; **any mismatch pages**.
+
+**Metadata** has a **synchronous replica** in another AZ and point-in-time restore.
 
 ### Correctness: no lost edits, no partial files (decisions 2, 3, 4)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Two devices edit the same file.** | The second commit gets 409 and becomes a conflicted copy. A delete that races an edit also gets 409, so the edit wins. | Last writer wins: loses an edit. File locks: offline devices can't take them. |
-| **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | `next_seq` is a row locked until the commit ends, so `seq` follows commit order. | A database sequence: numbers can commit out of order. |
-| **A nudge is lost.** | Nudges carry no data; `/changes` is the source of truth. | Changes inside the nudge: a lost one would lose the change. |
-| **An upload is interrupted.** | Nothing is visible until the commit, and `user_chunks` records what landed. | Upload sessions with heartbeats: more state for the same result. |
+| **Two devices edit the same file.** | The second commit gets 409 and becomes a **conflicted copy**. A delete that races an edit also gets 409, so **the edit wins**. | Last writer wins: loses an edit. File locks: offline devices can't take them. |
+| **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | `next_seq` is a row **locked until the commit ends**, so `seq` follows commit order. | A database sequence: numbers can commit out of order. |
+| **A nudge is lost.** | Nudges carry no data; **`/changes` is the source of truth**. | Changes inside the nudge: a lost one would lose the change. |
+| **An upload is interrupted.** | **Nothing is visible until the commit**, and `user_chunks` records what landed. | Upload sessions with heartbeats: more state for the same result. |
 
 ### Low cost: storage under half of S3 Standard
-~2 EB (500M users × 4 GB) is ~$40M/month at S3 Standard prices.
-- **Tiering:** Intelligent-Tiering cuts the price to about half after 30 days without reads and under a fifth after 90, with no retrieval delay. If ~70% of bytes go cold (assumed), the blended cost is ~40% of Standard.
+~2 EB (500M users × 4 GB) is **~$40M/month** at S3 Standard prices.
+- **Tiering:** Intelligent-Tiering cuts the price to about half after 30 days without reads and under a fifth after 90, with no retrieval delay. If **~70% of bytes go cold (assumed)**, the blended cost is **~40% of Standard**.
 - **Dedup within a user:** copies and versions share chunks.
-- **Not chosen: dedup across users.** Anyone who knows a chunk's hash could claim its content, and refcounts would span shards.
+- **Not chosen: dedup across users.** Anyone who knows a chunk's hash **could claim its content**, and refcounts would **span shards**.
 
 ### Performance
 Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targets. Two more things are needed:
-- **Checking every chunk in S3** would add ~10 s to a 50 GB commit (~50k HEADs): S3 events record uploads in `uploaded_at` instead.
-- **Download reads on the primary** (~18k/s peak) would compete with commits: replicas serve them.
+- **Checking every chunk in S3** would add **~10 s** to a 50 GB commit (~50k HEADs): **S3 events** record uploads in `uploaded_at` instead.
+- **Download reads on the primary** (~18k/s peak) would compete with commits: **replicas** serve them.
 
 ### Scalability: 10× traffic, 5× data (decisions 4, 6)
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards of 2 TB now, ~1,750 at 5×; the User Service's `shard_id` lets users move one at a time. | hash(user_id) mod N: changing N moves nearly everyone. A Spanner-like database: no resharding, but a much higher cost per row. |
-| **Connections:** ~100M now, ~1B at 10×. | ~100k per Notification Service instance (~10k instances at 10×); Redis holds ~100 GB of subscriptions. After a Redis failover, devices are told to call `/changes`. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
-| **One busy user** (100k files at once). | Commits queue on the user's `next_seq` lock, ~5 ms each; batches of 100 make it ~5 s in total. Each device gets at most one nudge per second, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
+| **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | **~350 shards** of 2 TB now, **~1,750** at 5×; the User Service's `shard_id` lets **users move one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. A Spanner-like database: no resharding, but a much higher cost per row. |
+| **Connections:** ~100M now, ~1B at 10×. | **~100k per Notification Service instance** (~10k instances at 10×); Redis holds ~100 GB of subscriptions. After a Redis failover, devices are told to **call `/changes`**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
+| **One busy user** (100k files at once). | Commits **queue on the user's `next_seq` lock**, ~5 ms each; **batches of 100** make it ~5 s in total. Each device gets at most **one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
 
 The rest scales out: stateless services, Redis publishes (~70k/s at 10×), and CDN egress (~1 PB/day now, ~10 PB/day at 10×, at negotiated rates).
