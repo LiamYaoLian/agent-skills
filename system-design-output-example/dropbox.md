@@ -62,11 +62,10 @@ Assumed numbers, with expected growth already included.
 - `GET /changes/notifications -> text/event-stream` of `{changed: true}`: only a nudge to call `GET /changes`.
 
 <details>
-<summary>Delete, move, batch, and paging rules</summary>
+<summary>Delete, move, paging, and access rules</summary>
 
 - **Delete:** `DELETE /files/{file_id}?base_version -> {seq}`. **409 if the file changed** since `base_version`.
 - **Move or rename:** `PATCH /files/{file_id} {path} -> {seq}`. `version` stays the same, so it **never conflicts with an edit**; of two concurrent moves, **the last wins**. 409 if `path` is taken, 404 if the file was deleted.
-- **Batch:** `POST /files:batch {ops:[put | delete | move] // up to 100} -> {results:[{file_id, version, seq}]}`. **One transaction**, for sync bursts and folder renames (a folder is only a path prefix, so each file in it moves). **One failing op rejects the batch.**
 - **Paging chunk lists:** **page numbers** (1,000 per page), since a version never changes and pages can be fetched in parallel.
 - **Paging `/changes`:** **a cursor** (up to 1,000 entries), since a file that changes during paging moves to a higher `seq` and shows up again, **never skipped**.
 - **Access:** signed bearer token on every call; another user's `file_id` gets **404**. Upload URLs last 15 min and accept **only bytes with that SHA-256**. A CDN signature covers **only that user's chunks** and lasts 5 min; a longer download asks for a new one.
@@ -110,7 +109,7 @@ The Metadata Service calls the User Service for the user's `shard_id` and routes
 4. **Commit:** `PUT /files/{path}`, in **one shard transaction**:
    1. Bump `latest_version` **only where it equals `base_version`**; 0 rows updated → **409**.
    2. **Lock the `user_chunks` rows**, check that every chunk was uploaded, and **add 1 to each `refcount`**.
-   3. Insert the `file_versions` row and give the file the user's **next `seq`**.
+   3. Insert the `file_versions` row and, last, give the file the user's **next `seq`**.
 5. **Nudge:** once the **synchronous replica** has the commit, respond and **publish "changed"** to Redis.
 
 <details>
@@ -157,10 +156,11 @@ sequenceDiagram
 4. **Reconnect:** the client always calls `GET /changes` first, so **a lost nudge only delays a change**.
 
 <details>
-<summary>Edge cases: deletes, moves, long-offline devices</summary>
+<summary>Edge cases: deletes, moves, folder renames, long-offline devices</summary>
 
 - **Delete vs. edit:** a delete that gets 409 lost to a newer edit: **the edit wins**, and the client downloads it back.
 - **Move to a taken path:** 409, so the client **adds a number to the name**. Deletes and moves commit like FR1 step 4, without the chunk work.
+- **Folder rename:** a folder is only a path prefix, so the client **moves each file in it**, several at a time (~10 s for 2,000 files). Other devices may briefly see it half moved; after a crash, the client moves the rest.
 - **Path still held locally** by another file: that file gets **a temporary name** first.
 - **Unsynced local edits** to a file that changed remotely: **a conflict** (step 3). If it was deleted remotely, the user drops the edit or **uploads it as a new file**.
 - **Crash while applying a page:** applying it again is **harmless**. The device's own changes already match its local database, so they need no work.
@@ -210,7 +210,7 @@ The main risk is **two devices changing the same file**; the `base_version` chec
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Two commits at once could finish out of order:** if 105 commits before 104, a device reads 105, moves its cursor past 104, and misses it. | Each commit gets its `seq` by updating the user's `next_seq` row, which **stays locked until the commit ends**, so 105 can't commit before 104. | A database sequence: it hands out 105 without waiting for 104 to commit. |
+| **Two commits at once could finish out of order:** if 105 commits before 104, a device reads 105, moves its cursor past 104, and misses it. | Each commit gets its `seq` by updating the user's `next_seq` row as its last step. The row **stays locked until the commit ends** (~5 ms, and only for that user), so 105 can't commit before 104. | A database sequence: it hands out 105 without waiting for 104 to commit. A conditional write on `next_seq`: edits to different files would reject each other. |
 | **One device deletes a file another just edited.** | The delete carries `base_version` too, so it gets 409 and **the edit wins**. | Delete always wins: loses the edit. |
 
 ### Low cost: storage under half of S3 Standard
@@ -230,6 +230,6 @@ Chunks (decision 1) and nudges (decision 4) meet the transfer and 10 s sync targ
 |---|---|---|
 | **Metadata size:** ~0.7 PB (1T files, ~1.2T versions, ~1T chunk rows). | ~350 shards of 2 TB. Each user's shard is looked up, not computed, so **users can move to a new shard one at a time**. | hash(user_id) mod N: changing N moves nearly everyone. |
 | **Connections:** ~100M at peak. | **Any instance can serve any device**, so we just add instances (~100k connections each, so ~1,000 instances). Each subscribes in Redis to its users' channels (~10 GB in total). A Redis failover can lose nudges, so **devices then check `/changes` themselves**. | Pinning users to instances by hash: no Redis, but scaling out moves connections. |
-| **One busy user** (100k files at once). | One user's commits run one at a time, since each takes the next `seq` from the same row (~5 ms each, so ~8 min for 100k). **Committing 100 files at once** cuts that to ~5 s. Their other devices get **at most one nudge per second**, plus a final one if more arrived. | A sequence per file: `/changes` would need a cursor per file. |
+| **One busy user** (uploads 100k files). | One user's commits run one at a time, since each takes the next `seq` from the same row (~5 ms each, so ~8 min for 100k). **The upload takes far longer** (~200 GB, over 4 hours at 100 Mbps), so this isn't the bottleneck. Their other devices get **at most one nudge per second**, plus a final one if more arrived. | A batch commit endpoint: only helps when a huge folder is renamed or deleted, since nothing is uploaded. |
 
 The rest scales out: stateless services, Redis publishes (~7k/s at peak), and CDN egress (~1 PB/day).
