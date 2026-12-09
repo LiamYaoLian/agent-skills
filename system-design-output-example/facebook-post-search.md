@@ -1,162 +1,194 @@
 # Facebook Post Search Design Doc
 
-Users create and like posts, and search all posts by keyword, sorted by recency or by like count. Constraint: no Elasticsearch (or another search engine): we build the inverted index (keyword → post ids) ourselves.
-
 ## 1. Functional Requirements
-- **FR1** A user creates a text post, and likes any post (once per user per post).
-- **FR2** A user searches posts by one keyword (a word or hashtag).
-- **FR3** Search results are sorted by recency or by like count, newest/most liked first, with pagination.
-- **Out of scope:** multi-word and phrase queries (the extension: also index adjacent word pairs as terms), typo tolerance, relevance ranking, personalization, unlike, edit and delete, comments, privacy (all posts are assumed public), languages written without spaces (CJK needs word segmentation), own user/auth.
-- **Assumption:** a User Service owned by another team returns author names by user id; the API gateway validates the token and passes `user_id`.
+- **FR1** A user **creates** text posts and **likes** posts, **once per user per post**.
+- **FR2** A user **searches all posts by keyword** (one word or hashtag).
+- **FR3** Results are **sorted by recency or by like count**, highest first, page by page.
+- **Out of scope:** multi-word and phrase queries (they would need more index, e.g. adjacent word pairs), typo tolerance, relevance ranking, personalization, unlike, edit, delete, comments, privacy (all posts are assumed public), languages written without spaces, own user/auth.
 
 ## 2. Non-Functional Requirements
 
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Create post / like (FR1): CP on Kafka.** A write is acknowledged only after Kafka replicates it (`acks=all`, 2 in-sync replicas); if Kafka can't, the write fails and the client retries, rather than risk losing it. **Search (FR2, FR3): AP, eventually consistent.** Search answers from whatever the index and cache hold: a new post appears within 1 min, the author included (no read-your-writes in search); like counts and like order lag by up to 1 min. |
-| **Performance** | Create post and like p99 < 200 ms. Search p99 < 500 ms. **Freshness:** a post is searchable, and a like shows in counts and like order, within 1 min (p99). |
+| **Consistency vs. availability** | **Create and like (FR1): CP.** If Kafka can't replicate the write, it fails and the client retries; accepting it on one broker could lose it. **Search (FR2, FR3): AP**, eventually consistent, also for the author's own posts. |
+| **Performance** | Create and like: p99 **< 200 ms**. Search: p99 **< 500 ms**. Freshness: a new post or like shows in search within **1 min** at p99. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Fault tolerance** | Every acknowledged post becomes searchable, and every like is counted **exactly once**, despite crashes, retries and replays. |
-| **Availability** | Search 99.95%; create post and like 99.95%, the same as Kafka's. |
+| **Fault tolerance** | **Every acknowledged post becomes searchable**, and **every like counts exactly once**, despite crashes and retries. |
+| **Availability** | Search **99.95%**; create and like 99.9%. |
 
-**Not prioritized:**
-- **Correctness:** like order is approximate by design (10% buckets, see FR3); exact like counts are covered under Fault tolerance.
-- **Durability:** Kafka keeps 3 replicas until the consumers write to Bigtable, which is replicated across zones.
-- **Security:** all posts are public; auth is the gateway's.
-- **Low cost:** the index is ~3.5 PB at growth (Scalability); accepted, as a search engine would store about as much.
-- **Audit, fairness:** not needed for search.
+**Not prioritized:** correctness (counting is covered under Fault tolerance; like order may be approximate on deep pages), durability (Kafka and Bigtable replicate across zones), security (public posts; auth at the gateway), low cost (petabytes of index are accepted), audit (no regulatory need), fairness (rate limits at the gateway).
 
-## 3. Constraints
-- **Traffic:**
-  - 2B DAU.
-  - Posts: 1B/day → ~12k/s average, ~35k/s peak.
-  - Likes: 10B/day → ~115k/s average, ~350k/s peak.
-  - Searches: 2B/day → ~23k/s average, ~70k/s peak.
-- **Data:**
-  - ~3.6T posts (10 years), all searchable, kept forever.
-  - A post: ~500 B (text averages ~200 B, plus ids and timestamps); ~20 distinct keywords after dropping stopwords.
-- **Growth:** 3× peak traffic (~105k posts/s, ~1M likes/s, ~210k searches/s) and 10 more years of posts (~7T in all), without a redesign.
-- **Fixed limits:** no Elasticsearch, Solr or OpenSearch.
+## 3. Key Decisions
+The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
 
-## 4. API
-- **FR1** `POST /posts {text} -> 201 {post_id, created_at}`
-  - Header `Idempotency-Key`: a retry with the same key returns the same `post_id`. Text ≤ 63k chars. 503 if Kafka doesn't ack within 1 s.
-- **FR1** `POST /posts/{post_id}/likes -> 202`
-  - Idempotent per user: liking twice counts once. 202 because counting is async.
-- **FR2, FR3** `GET /search?keyword=worldcup&sort=recent|likes&limit=20&cursor -> {posts:[{post_id, author:{user_id, name}, text, created_at, like_count}], next_cursor, stale // served from cache because Bigtable failed}`
-  - `limit` ≤ 50. Cursor, not page number: new posts don't shift pages, and each page seeks in the index instead of skipping rows. The cursor is the last result's sort position, opaque to the client.
-  - A keyword that is empty or a stopword after normalization returns no posts.
+| # | Hard problem | Decision | Rejected, and why | Cost we accept |
+|---|---|---|---|---|
+| 1 | Find a keyword's newest posts among 3.6T, without a search engine. | Our own inverted index (keyword → posts): **one row per keyword and post, sorted newest first**, in Bigtable. A page is **a short range read**. | Redis sorted sets: petabytes of RAM. Postgres full-text (GIN): returns matches unsorted, and a common word has billions. Cassandra: a common word becomes one partition of billions of rows; splitting it by time makes rare words probe many empty partitions. | ~20 index rows per post; ~2.6 PB of index |
+| 2 | Sort by a like count that changes 350k times a second. | A second index by **coarse like bucket** (8–15, 16–31, …), **sorted by exact count at read time**. | Exact count in the index: up to 14M row writes/s. Sorting all matches per query: billions of rows for a common word. | A likes page reads ~100 posts (estimate) to return 20; order is approximate inside very large buckets |
+| 3 | A post must not be saved but never indexed. | **Kafka is the commit point**; the post row and index rows are written from it. | Save to the database, then publish: a crash in between leaves the post unsearchable. Index inside the request: ~20 writes that can half fail. | Posts aren't searchable at once; no creates while Kafka is down |
+| 4 | Retries and replays must not count a like twice, or drop it. | **One row per (post, user)** remembers which Kafka message created it, and **each count remembers the last message it includes**. | Atomic increments: a replay adds again. Counting rows on read: millions for a popular post. | A conditional write per like; the Kafka partition count is fixed |
+| 5 | A viral hashtag's new index rows all land next to each other, on one server. | **Split every keyword into 4 key ranges**. | Split only hot keywords: a spike hits before it's detected, and readers must know when the split began. | Every search runs 4 range reads |
 
-## 5. Database Schema
+## 4. Constraints
+Assumed numbers, with expected growth already included.
+
+- **Traffic:** 2B DAU.
+  - Posts: 1B/day, ~12k/s average, ~35k/s peak.
+  - Likes: 10B/day, ~115k/s average, **~350k/s peak**.
+  - Searches: 2B/day, ~23k/s average, ~70k/s peak.
+- **Data:** **~3.6T posts** (10 years), all searchable, kept forever. A post is ~500 B and has **~20 distinct keywords**.
+- **Fixed limits:** **no Elasticsearch** or similar engine (OpenSearch, Solr).
+
+## 5. API
+**Create and like (FR1)**
+- `POST /posts {text}` with an `Idempotency-Key` header `-> 201 {post_id, created_at}`
+- `POST /posts/{post_id}/likes -> 202`: accepted, counted within seconds. **Liking twice counts once.**
+
+**Search (FR2, FR3)**
+- `GET /search?keyword=worldcup&sort=recent|likes&limit=20&cursor -> {posts:[{post_id, author_id, author_name, text, created_at, like_count}], next_cursor, stale // older cached copy, the index was unreachable}`
+
+<details>
+<summary>Limits, errors, and paging</summary>
+
+- **No Kafka ack within 1 s:** **503**; the client retries a post with the same key and gets **the same `post_id`**.
+- **Limits:** text up to 63k characters, of which **the first 200 distinct keywords are indexed**; `limit` up to 50.
+- **Stopwords** (very common words such as "the"): not indexed, so searching one returns **an empty list**.
+- **Paging:** **a cursor**, not a page number, so new posts don't shift pages and each page seeks straight to its start. With `sort=likes`, a post that gains likes between pages **may repeat or be missed**; the client drops repeats.
+
+</details>
+
+## 6. Database Schema
 | Store / table | Fields |
 |---|---|
-| Kafka `post_events` | post_id (partition key), type = `created` {author_id, text, created_at} or `like_bucket_changed` {old_bucket, new_bucket}. One topic, so a post's events stay in order |
-| Kafka `likes` | post_id (partition key), user_id, liked_at |
-| Bigtable `posts` | row key hash(post_id) mod 1000 \| post_id (spreads time-ordered ids); author_id, text, created_at, terms (its keywords), like_count, like_offset (Kafka offset of the last like counted) |
-| Bigtable `post_idempotency` | row key author_id \| idempotency_key; post_id. Deleted after 24 h (garbage-collection policy) |
-| Bigtable `likes` | row key post_id \| user_id; kafka_offset (of the like event that created the row) |
-| Bigtable `index_recent` | row key term \| salt \| rev(post_id); no value |
-| Bigtable `index_likes` | row key term \| salt \| rev(like_bucket) \| rev(post_id); no value |
-| Redis `search_results` | key keyword + sort + cursor (pages 1–2 only); the hydrated page. Fresh for 30 s, kept 1 h as a stale fallback |
+| Kafka `post_events` | post_id (partition key), type: `created` {author_id, text} or `recheck_likes` {} |
+| Kafka `likes` | post_id (partition key), user_id |
+| Bigtable `posts` | hash(post_id) + post_id (row key), author_id, text, keywords, like_count, last_like_offset (Kafka position of the last like counted), indexed_like_bucket (where `index_likes` has it; 0 = not there) |
+| Bigtable `likes` | hash(post_id, user_id) + post_id + user_id (row key), kafka_offset (the message that created the row) |
+| Bigtable `index_recent` | split + keyword + reversed post_id (row key) |
+| Bigtable `index_likes` | split + keyword + reversed like_bucket + reversed post_id (row key) |
+| Bigtable `post_idempotency` | author_id + idempotency_key (row key), post_id; TTL 24 h |
+| Redis `search_results` | keyword + sort + limit + cursor (key), the page as JSON; TTL 10 min |
 
-- **post_id:** a Snowflake id (64-bit: millisecond timestamp, machine id, sequence), so id order is time order.
-- **rev(x):** 2^63 − 1 − x, so a forward scan returns newest / most liked first.
-- **salt:** post_id mod 4, so one term's writes spread over 4 key ranges (Scalability).
-- **like_bucket:** floor(log₁.₁(like_count + 1)): a new bucket every ~10% of likes (100 likes → 48, 110 → 49).
+- **post_id** starts with a millisecond timestamp (a Snowflake ID), so **ID order is time order**. *Reversed* means subtracted from the maximum, so the highest value sorts first.
+- **split** is `post_id mod 4` (decision 5).
+- **like_bucket** is 0 below 8 likes, 1 for 8–15, 2 for 16–31, doubling each time. **Bucket 0 isn't stored in `index_likes`**: `index_recent` already lists those posts.
 
-## 6. High-Level Architecture
+## 7. High-Level Architecture
 ```mermaid
 flowchart LR
-  C[Client] --> GW[API Gateway<br/>auth]
-  GW --> PS[Post Service<br/>ids + idempotency]
-  GW --> LS[Like Service]
-  GW --> SS[Search Service<br/>normalize, merge, hydrate<br/>5-s local cache]
+  C[Client] --> GW[API Gateway<br/>auth, rate limit]
+  GW --> PS[Post Service<br/>assigns post_id]
+  GW --> LS[Like Service<br/>accepts likes]
+  GW --> SS[Search Service<br/>reads index, sorts,<br/>5-s local cache]
+  PS -->|idempotency key| BT
   PS --> KP[(Kafka post_events)]
   LS --> KL[(Kafka likes)]
-  KP --> IX[Indexer<br/>tokenize + write postings]
-  IX --> BT[(Bigtable<br/>posts, likes,<br/>index_recent, index_likes)]
-  KL --> LC[Like Counter<br/>dedup + 2-s batches]
+  KP --> IX[Indexer<br/>extracts keywords,<br/>only writer of the index]
+  IX --> BT[(Bigtable<br/>posts, likes,<br/>two indexes)]
+  KL --> LC[Like Counter<br/>dedups, counts<br/>in 2-s batches]
   LC --> BT
-  LC -->|bucket changed| KP
-  PS --> BT
-  SS --> RC[(Redis search_results)]
+  LC -->|bucket changed:<br/>recheck_likes| KP
+  SS --> RC[(Redis<br/>search results)]
   SS --> BT
-  SS --> US[User Service<br/>author names]
+  SS -.-> US[User Service<br/>author names]
 ```
 
-## 7. How Each Functional Requirement Works
-**FR1 Create a post** (`POST /posts`)
-1. The Post Service generates a Snowflake `post_id` and claims the idempotency key with a conditional write (Bigtable `checkAndMutate`: write only if the row is absent). If the key exists, it reuses the stored `post_id`.
-2. It produces a `created` event to `post_events` (`acks=all`) and waits up to 1 s; on the ack it returns 201. On timeout it returns 503; the retry reuses the key, so a late first produce just repeats the same `post_id`, which downstream writes treat as a no-op.
+## 8. How Each Functional Requirement Works
 
-**Indexing pipeline** (makes FR1 posts searchable for FR2)
-1. The Indexer consumes `post_events`, one consumer per partition. For `created`: it normalizes the text (lowercase, Unicode NFKC, split on non-letters and non-digits, `#WorldCup` → `worldcup`), drops ~300 stopwords and dedupes: ~20 terms, at most 200.
-2. It writes the `posts` row (text, author, terms) but never the like columns, so a replay can't reset a count. The row goes first so every posting can be hydrated.
-3. It writes one `index_recent` row and one `index_likes` row (bucket 0) per term in one batched write, then commits the Kafka offset. A retry rewrites the same keys.
-4. For `like_bucket_changed`: it reads the post's `terms` and, per term, deletes the old `index_likes` key and puts the new one in one batch. Both event types share the post's partition, so a bucket change is always applied after the post was indexed and in order with other changes.
+**FR1 Create a post** (`POST /posts`, decision 3)
+1. **Assign:** the Post Service generates a `post_id` and saves it under the idempotency key, **only if the key is new**; a retry gets the saved one.
+2. **Commit:** it publishes `created` to Kafka and returns 201 **only after the replicas have it**.
 
-**FR1 Like a post** (`POST /posts/{id}/likes`)
-1. The Like Service produces `{post_id, user_id}` to `likes` (keyed by post_id, `acks=all`) and returns 202.
+**Indexing pipeline** (decisions 1, 2)
+1. **Extract:** the Indexer lowercases the text, splits it into words (`#WorldCup` → `worldcup`), and drops stopwords and repeats.
+2. **Save:** it writes the `posts` row, **never touching the like count**, then one `index_recent` row per keyword in a batch.
+3. **Place by likes:** on `created` or `recheck_likes`, it works out the bucket from the **current `like_count`**. If that's above 0, it writes the `index_likes` rows there, **then switches `indexed_like_bucket`**, then deletes the rows in the old bucket.
+4. **Acknowledge:** it commits its Kafka position **only after all writes succeed**. Repeating any step writes the same rows.
 
-**Like counting pipeline** (keeps FR3's like order and counts fresh)
-1. The Like Counter consumes `likes`. Per event, a conditional write creates the `likes` row with the event's Kafka offset if absent. It counts the event if the write applied, or if the existing row holds this same offset (a replay of an event already seen but whose count may not have been saved). Otherwise it is a duplicate like and is dropped.
-2. It buffers counts per post for 2 s, then per post reads `like_count` and `like_offset` and writes `like_count + n` with the batch's highest offset, conditional on `like_offset` being unchanged. A batch whose highest offset ≤ `like_offset` is already counted and skipped. Then it commits the Kafka offsets. If the `posts` row doesn't exist yet (indexing lags by seconds), it retries with backoff.
-3. If the new count has a different `like_bucket`, it produces `like_bucket_changed` to `post_events` (Indexer step 4).
+**FR1 Like a post** (`POST /posts/{post_id}/likes`, decision 4)
+1. **Accept:** the Like Service publishes the like to Kafka and returns 202 once it's replicated.
+2. **Dedup:** the Like Counter creates the (post, user) row **only if absent**, storing the message's offset (its position in the partition). If the row exists with **a different offset, it's a second like** and is dropped; with the same offset, it's a replay and goes on to step 3.
+3. **Count:** every 2 s, it adds each post's new likes to `like_count`, **skipping offsets up to `last_like_offset`**, and saves both fields in **one conditional row write**.
+4. **Recheck:** if the count's bucket is no longer `indexed_like_bucket`, it publishes `recheck_likes`. Only then does it commit its Kafka position, so **a crash can't lose the recheck**.
 
-**FR2, FR3 Search** (`GET /search?keyword&sort&cursor`)
-1. The Search Service normalizes the keyword with the Indexer's tokenizer.
-2. It checks its local cache (5 s), then Redis `search_results` (30 s). On a hit it returns the page.
-3. On a miss it runs 4 scans in parallel, one per salt, on `index_recent` or `index_likes`: prefix `term|salt|`, starting just after the cursor's position, up to `limit` rows each. It merges them by key (a k-way merge) and keeps the first `limit`. Each scan is one seek plus a sequential read, however many postings the term has.
-4. It multi-gets the `posts` rows (text, author, like_count), skipping any not yet written, and batch-looks up author names in the User Service (cached 5 min).
-5. It sets `next_cursor` to the last result's (bucket, post_id), caches pages 1–2 in Redis, and returns.
+<details>
+<summary>Edge cases: repeated creates, early likes, slow consumers</summary>
 
-With `sort=likes`, results are ordered by bucket, then newest first: posts within ~10% of each other's like count may appear out of exact order, while `like_count` shown is exact.
+- **`created` delivered twice**, even after the post gained likes: the bucket comes from the current count, so the post **stays in its bucket**.
+- **Like arrives before the post is indexed:** the count is saved in the `posts` row anyway, and the Indexer **picks it up when `created` arrives**.
+- **Like on a post that doesn't exist:** leaves a count with no text, which **search never shows**.
+- **A consumer that lost its partition but is still running:** the count write requires an **unchanged `last_like_offset`**, and `indexed_like_bucket` **only ever goes up**, so its late writes are **rejected, or ignored by search** (FR3 step 2).
+- **Idempotency store unreachable:** the Post Service **creates the post anyway**; a retry in that window may make a duplicate post.
 
-## 8. Deep Dive
+</details>
+
+**FR2 Search, newest first** (`GET /search?sort=recent`, decisions 1, 5)
+1. **Check caches:** the Search Service processes the keyword like the Indexer does, then looks in its local cache (5 s) and Redis (used if under 30 s old).
+2. **Read the index:** on a miss, it reads the next `limit` rows from **each of the keyword's 4 ranges in parallel**, starting at the cursor, and **merges them by `post_id`**.
+3. **Fill in:** it fetches those `posts` rows in one batch and author names from the User Service, then caches the page.
+
+**FR3 Search, most liked first** (`sort=likes`, decision 2)
+1. **Collect:** from the highest bucket down, it reads **whole buckets** until it has `limit` posts. After bucket 1, it continues in `index_recent` for posts under 8 likes.
+2. **Filter:** it fetches those posts' counts and keeps a post only in the bucket its **`indexed_like_bucket`** names, so a post being moved **never shows twice**.
+3. **Sort:** it orders them by **exact `like_count`** and returns the first `limit`. Every post in a higher bucket has more likes than any in a lower one, so **the page order is exact**, apart from likes still being processed.
+
+<details>
+<summary>Edge cases: very large buckets, the likes cursor</summary>
+
+- **Bucket with over 1,000 matches:** read **1,000 at a time, newest first**, and sorted within each group, so **order is approximate across groups**. High buckets are small, so this mostly affects deep pages, or a new hashtag whose posts have few likes yet.
+- **Likes cursor:** holds the bucket, where the group started, and the last post's count and ID. The next page **rereads that group** and continues after that post.
+- **Index row whose post isn't readable yet** (replica lag): **skipped**, and the next row takes its place.
+
+</details>
+
+## 9. Deep Dive
 
 ### Component tech choices
-- **Inverted index: Bigtable (rows sorted by key, range scans), not Redis sorted sets, Cassandra or Postgres full-text.** Redis: ~3.5 PB of postings can't sit in RAM. Cassandra: a term's postings would be one partition (billions of rows for a common word) or need time buckets that make a rare term's read probe many empty buckets; Bigtable splits a busy term's key range across servers on its own and serves a rare term in one seek. Postgres GIN: a full-text index over 7T posts needs manual sharding, and GIN can't return rows sorted by likes.
-- **Posts, likes, idempotency keys: Bigtable too, not a separate database.** Single-row conditional writes are all they need, so one store to run.
-- **Event log: Kafka, not writing to Bigtable first.** It is the commit point, so no dual write (DB then queue) can lose an index update; it lets the Indexer and Like Counter replay; and keying by post_id orders each post's events.
-- **Like Counter: a plain Kafka consumer, not Flink.** It keeps only a 2-s buffer; exactly-once comes from `like_offset`, not checkpointed state.
-- **Result cache: Redis plus a 5-s in-process cache, not a CDN.** Privacy filtering (out of scope today) would make results per user, and a CDN couldn't serve them.
+The Bigtable index and Kafka as the commit point are decisions 1 and 3. The rest could be swapped without changing the design:
 
-### Fault tolerance (every post indexed, every like counted once)
+<details>
+<summary>Routine choices: Bigtable or HBase, posts and likes store, Like Counter, cache</summary>
+
+- **Sorted store: Bigtable**, not HBase. Same data model, but **splitting and moving key ranges is managed**.
+- **Posts and likes: Bigtable too**, not DynamoDB. Both have the single-row conditional writes we need; this is **one system fewer to run**.
+- **Like Counter: a plain Kafka consumer**, not Flink. It holds 2 s of data, and **the stored offsets already make replays safe**.
+- **Result cache: Redis**, not a CDN. Search requests are authenticated, and privacy rules, if added, would make **results differ per user**.
+
+</details>
+
+### Fault tolerance: every post searchable, every like counted once
+The biggest risk is **a consumer crashing halfway through its writes**. Decisions 3 and 4 make every step safe to repeat; what remains:
+
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Post acknowledged but never indexed.** | The post is in Kafka before the 201; the Indexer commits offsets only after its writes. Warn when Indexer lag > 1 min, page at 10 min (retention is 7 days). | Write Bigtable, then produce: a crash between them leaves an unindexed post. |
-| **Client retries a post** after a timeout. | `post_idempotency` returns the same `post_id`; every downstream write is keyed by it. | No key: each retry is a new post. |
-| **Duplicate like:** double tap, client retry, Kafka redelivery. | The `likes` row's conditional write; the stored offset tells a replay (count it) from a second like (drop it). | Dedup in Like Counter memory: a user can re-like a post years later. |
-| **Like Counter crashes** after writing a count but before committing offsets; on replay the batch would be added again. | Skip batches whose highest offset ≤ `like_offset`. The write is conditional on the old `like_offset`, so a stalled consumer that lost its partition can't overwrite the new owner's count. | Bigtable's atomic increment: not idempotent, so replays double count. |
-| **Bigtable write fails** in the Indexer or Like Counter. | Retry with exponential backoff and jitter; the partition waits rather than skip, since order matters. A malformed event goes to a dead-letter topic after 5 tries; page on any. | Skip and move on: the post is missing from search for good. |
-| **Like on a post not indexed yet**, or on a nonexistent post. | Retry with backoff up to 10 min, then dead-letter; alert when the dead-letter rate > 0.01% of likes. | Count without a `posts` row: a bucket change could be applied before the post's postings exist. |
+| **Consumer stuck or behind:** posts and likes wait in Kafka. | **Kafka keeps 7 days.** Warn at 1 min of lag, page at 10 min. | Skip ahead to stay fresh: skipped posts are never searchable. |
+| **Bigtable write keeps failing.** | Retry with backoff and jitter; **the partition waits**, and the lag alert fires. | Set the message aside and go on: later likes would move `last_like_offset` past it, so it would never count. |
+| **Message that can't be processed** (a bug or bad data). | After 5 tries it goes to **a dead-letter topic, and we page on the first one**. Posts are replayed after the fix; a like is re-sent as a new message, after deleting its row if it has one. | Retry forever: one bad message blocks its partition. |
+| **Adding Kafka partitions** moves posts to partitions with unrelated offsets, which breaks decision 4. | **256 partitions from the start**: ~1.4k likes/s each at peak. | Add them as traffic grows: counts would silently go wrong. |
 
-### Availability (search 99.95%, writes 99.95%)
-- **Writes are as available as Kafka:** 3 replicas across zones, `min.insync.replicas=2`. A broker failure shows ~10 s of errors on its partitions until new leaders are elected. Accepted to keep the Post and Like Services stateless.
-- **Search degrades to stale, not errors:** Bigtable runs replicated in two regions with automatic failover. If Bigtable errors or exceeds 300 ms, the Search Service returns the Redis copy (kept 1 h) with `stale: true`, or 503 for an uncached query.
-- **Redis down:** the Search Service goes straight to Bigtable; the local cache keeps hot keywords off it (Scalability).
+### Availability: search 99.95%, create and like 99.9%
+The biggest risk to search is **losing the Bigtable cluster**.
+- **Search reads fail over on their own:** Bigtable has a replica cluster in a second region, and reads go to whichever is healthy. If both are slow (over 300 ms), search returns **the Redis copy, up to 10 min old, with `stale: true`**, or 503 if there is none.
+- **Index and count writes use one cluster**, because conditional writes are only safe against a single copy. If it fails, **search goes stale but stays up** while Kafka buffers. In a long outage, an operator points the consumers at the other cluster and **rewinds Kafka 1 h**, which redoes any writes that hadn't replicated.
+- **Create and like need only Kafka**, which we assume stays up across 3 zones. If its region is lost, both stop; search doesn't.
 
 ### Performance
-- **Search by scanning posts:** impossible at 3.6T posts → the inverted index, one seek per salt.
-- **Sorting by likes at query time:** a common word has billions of postings → a second index sorted by bucket, kept current by the Like Counter.
-- **Exact like count as the sort key:** each like would rewrite ~20 rows → 10% buckets, so a post moves about 10 times per tenfold growth in likes.
-- **Hydrating 20 posts one by one:** → one batched multi-get; like counts live in the `posts` row, so no second read.
-- **Repeated popular queries:** → Redis and the local cache; 30 s keeps them within the 1-min freshness target.
+The biggest risk is **the likes sort on a common word**; buckets (decision 2) keep it from reading every match.
+- **Batch reads:** a page's posts are fetched **in one request**, not 20. For the likes sort, counts come first, then text **only for the posts returned**.
+- **Short-lived caches:** repeated searches skip the index. A cached page is **at most 35 s old** (30 s in Redis, then 5 s locally), which leaves 25 s of the freshness target for the pipeline; it normally takes a few seconds.
 
-### Scalability (to 105k posts/s, 1M likes/s, 210k searches/s, 7T posts)
-Stateless services and Kafka scale out (512 partitions per topic, sized for 3×). What needs work:
+### Scalability
+The biggest risk is **index writes**, since each post or bucket change touches ~20 rows. Hot keyword writes are decision 5: a hashtag in 20% of posts is ~7k rows/s, near one Bigtable node's limit (~10k/s), and ~1.8k/s per range once split. Services scale out.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **Index writes:** ~4.2M rows/s at 3× (105k posts/s × 20 terms × 2 indexes). | One batched write per post; at ~10k rows/s per Bigtable node, ~600 write nodes with like moves (next row). | Index fewer terms: misses posts. |
-| **Hot term writes:** a viral hashtag at ~20k posts/s; its newest keys are adjacent, so they hit one server. | Fixed 4-way salt: ≤ 5k rows/s per key range. Reads merge 4 scans. | Salt only detected-hot terms: needs detection and a cutover point, and a spike is hot before it's detected. |
-| **Like order churn:** each like could move a post in ~20 rows of `index_likes`. | Buckets plus 2-s batching: ~5% of likes change a bucket (assumed: most likes go to posts already past 100), so ~2M row writes/s at 3×. | Exact counts as sort key: ~40M row writes/s. |
-| **Hot post likes:** 50k likes/s on one post. | Its Kafka partition takes ~5 MB/s; the Like Counter turns them into one count write per 2 s. Its `likes` rows differ by user_id, so Bigtable splits that range across servers. | Sharded counters: not needed once writes are batched. |
-| **Hot keyword reads:** 50k searches/s for one keyword. | Each of ~500 Search Service instances asks Redis at most once per 5 s per key, with one in-flight request per key; if Redis is down or the key expires, Bigtable sees ≤ ~100 reads/s for it. | Redis alone: one Redis shard per key, and none if Redis is down. |
-| **Search reads:** ~85k Bigtable queries/s at 3× (assuming 60% cache hits), each 4 scans + a 20-row multi-get, ~2M rows/s. | Served by both replicated clusters; ~200 nodes' worth. | — |
-| **Index storage:** ~3.5 PB at growth (7T posts × 20 terms × 2 indexes × ~12 B per compressed row). | Bigtable adds storage with nodes; old postings can move to HDD-backed clusters. | Cap each term to its top 1,000 results: breaks deep pagination and needs a trim job. |
-| **Redis memory.** | Only pages 1–2 cached: ~100 GB (~5M distinct pages × 20 KB). | Cache every page: deep pages are rarely re-read. |
+| **Index writes:** 700k rows/s for new posts, plus bucket moves. | **Starting at 8 likes and doubling** caps moves at ~0.19 writes per like and keyword, however likes are spread: **≤ 1.3M rows/s**. With likes and counts, ≤ ~3M rows/s in all, or ~300 nodes. | 10% buckets: finer order, but up to 5× the moves, since a post with few likes would move on almost every one. |
+| **Storage:** ~5.5 PB per cluster (index 2.6 PB at ~30 B per row, posts 1.8 PB, likes 1.1 PB), so **storage, not traffic, sets the node count**: over 1,000 at 5 TB each. | Bigtable **splits ranges as they grow**. If cost matters later, **pack old index rows**, many post IDs to a row. | Keep only each keyword's top 1,000 posts: ends deep paging. |
+| **Viral post:** 20k likes/s on one post, so one Kafka partition. | Its like rows are **spread by a hash of post and user**; the Like Counter writes them in parallel and **updates the count once per 2 s**. | Splitting the count over several rows: batching already makes it one small write. |
+| **Hot keyword reads:** 20k searches/s for one word. | **The local cache and one in-flight request per page** limit 500 instances to ~100 reads/s, **even if Redis is down or the entry expires**. | Redis alone: an outage sends it all to the same few index rows. |
+| **Redis lost:** all ~70k searches/s reach Bigtable, not ~28k (assuming 60% hits). | With half the searches sorted by likes, that's ~4M rows/s, or ~4k/s per node: **the 1,000+ nodes that storage needs** can take it. | A standby cache: another system for load we can absorb. |
+| **Redis memory.** | **Only the first two pages are cached**, for 10 min: ≤ ~170 GB (28k pages/s × 600 s × 10 KB). | Cache every page: deep pages are rarely read twice. |
