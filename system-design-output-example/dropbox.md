@@ -47,14 +47,15 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **FR1** `POST /chunks/upload-urls {chunk_hashes} -> {missing:[{chunk_hash, upload_url // presigned S3 PUT, 15 min, only accepts bytes with that SHA-256}]}`
 - **FR1** `PUT <upload_url>` (straight to S3): one content-defined chunk.
 - **FR1** `PUT /files/{path} {chunk_hashes, size, base_version // null for a new file, device_id} -> {file_id, version, seq}`
-  - 409 `{latest_version}` if `base_version` isn't the latest; 400 `{missing_chunks}` if a chunk isn't in S3. A body may list up to 100 path updates in one call (one transaction), for sync bursts.
-- **FR2** `GET /files/{file_id}/versions/{version}/chunks?cursor=0 -> {size, chunks:[{chunk_hash, offset, download_url // CDN signed URL, 5 min}], next_cursor}`
-  - 1,000 chunks per page (a 50 GB file has ~50k). A chunk offset is a stable cursor here, because a version's chunk list never changes.
+  - 409 `{latest_version}` if `base_version` isn't the latest; 400 `{missing_chunks}` if a chunk isn't in S3.
+- **FR1, FR3** `POST /files:batch {device_id, updates:[{path, chunk_hashes, size, base_version}] // up to 100} -> {results:[{path, file_id, version, seq}]}`: for sync bursts, one transaction for all of them; 409 `{conflicts:[{path, latest_version}]}` or 400 `{missing_chunks}` rejects the whole batch, and the client retries the rest without those files.
+- **FR2** `GET /files/{file_id}/versions/{version}/chunks?page=0 -> {size, chunk_count, chunks:[{chunk_hash, offset, download_url // CDN signed URL, 5 min}]}`
+  - 1,000 chunks per page (a 50 GB file has ~50k, so ~50 pages). Page numbers, not a cursor: a version's chunk list never changes, so page N always holds the same chunks, and after page 0 gives `chunk_count` the client fetches the other pages in parallel. A page is a slice of one row's `chunk_hashes` array, so no rows are skipped as with SQL `OFFSET`.
 - **FR2** `GET /files/{file_id}/content?version` (optional `Range: bytes=start-end`) `-> 200 file bytes | 206 the range`: for browsers, which can't assemble chunks. Range lets a video player seek and an interrupted download resume.
 - **FR3** `GET /changes?cursor -> {entries:[{seq, file_id, path // in the user's Dropbox after the op; a move finds the old path by file_id, op: put|delete|move, version, chunk_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
 - **FR3** `GET /files?cursor -> {entries, next_cursor, changes_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
 - **FR3** `GET /events -> text/event-stream` of `{changed: true}` events.
-- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a change `seq`) seeks in the index. Signed bearer token on every call; the gateway gets `shard_id` from the User Service; another user's `file_id` gets 404.
+- Cursors, not page numbers, for `/changes` and `/files` (a version's chunk list is the exception: it never changes): new rows arrive during paging, and a cursor (the last `file_id` listed, or a change `seq`) seeks in the index. Signed bearer token on every call; the gateway gets `shard_id` from the User Service; another user's `file_id` gets 404.
 
 ## 5. Database Schema
 | Store / table | Fields |
@@ -173,7 +174,7 @@ Stateless services scale out; Kafka carries only ~70k events/s at 10×. S3 keys 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Metadata size:** ~0.7 PB now (1T files, ~1.2T versions, ~1T chunk rows), ~3.5 PB at 5×. | ~350 shards at 2 TB each now, ~1,750 at 5×; users move between shards one at a time via the User Service's `shard_id`, not hash(user_id) mod N, which would move nearly everyone when N changes. | One distributed SQL database (Spanner-like): no resharding, but cross-region commit latency and a much higher cost per row. |
-| **One busy user** (a sync burst of 100k files). | All of a user's commits take the `change_counters.next_seq` lock, ~5 ms each; batching 100 files per commit makes 100k files ~5 s of commits. | A sequence per file: `/changes` would need a merge across files. |
+| **One busy user** (a sync burst of 100k files). | All of a user's commits take the `change_counters.next_seq` lock, ~5 ms each; batching 100 files per commit (`POST /files:batch`) makes 100k files ~5 s of commits. | A sequence per file: `/changes` would need a merge across files. |
 | **Persistent connections:** ~100M now, ~1B at 10×. | ~100k SSE connections per Notification Service instance (~10k instances at 10×). Redis sharded pub/sub holds ~1B channel subscriptions (~100 GB). On a Redis shard failover, Notification Service tells its devices to call `GET /changes`. | Route each user to a fixed instance by hash: no Redis hop, but scaling out moves connections and needs a membership service. |
 | **Nudge bursts:** a 100k-file upload. | The Notifier coalesces to ≤ 1 nudge per user per second; devices page `/changes` 1,000 entries at a time. | One nudge per commit: 100k pushes to each device. |
 | **Egress:** ~1 PB/day now (500M downloads × 2 MB), 10 PB/day at 10×. | CDN at negotiated rates, plus delta transfers. | — |
