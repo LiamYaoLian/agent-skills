@@ -209,7 +209,7 @@ The main risk is **two devices changing the same file**; the `base_version` chec
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **A reader sees `seq` 105 before 104 commits,** and skips 104 for good. | Each commit takes its `seq` from one row per user and **holds that row until it finishes**, so 105 can't commit before 104. | A database sequence: numbers can commit out of order. |
+| **Two commits at once could finish out of order:** if 105 commits before 104, a device reads 105, moves its cursor past 104, and misses it. | Each commit gets its `seq` by updating the user's `next_seq` row, which **stays locked until the commit ends**, so 105 can't commit before 104. | A database sequence: it hands out 105 without waiting for 104 to commit. |
 | **One device deletes a file another just edited.** | The delete carries `base_version` too, so it gets 409 and **the edit wins**. | Delete always wins: loses the edit. |
 
 ### Low cost: storage under half of S3 Standard
