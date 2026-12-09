@@ -73,7 +73,7 @@ One table with a row per persistent store and entity (not tokens in a URL or in-
 ## 7. High-Level Architecture
 A Mermaid `flowchart` showing the client, the API gateway and load balancer, services, queues, caches, stores and the external systems a main flow goes through. A reader should see the names first:
 - **Each node is a bold name, then its role in 2–5 words on the next line:** `AS["<b>Airspace Service</b><br/>live positions, conflict checks"]`. Leave out instance counts, protocols, intervals and mechanisms; other sections have them. Use the same names in the text.
-- **By default, put an `API Gateway & LB` node between callers and our services**, even in a small system: `GW["<b>API Gateway & LB</b><br/>auth, routing, load balancing"]`. Client requests, WebSocket connections and calls from external systems usually enter through it. Let traffic skip it when there's a reason, such as a CDN download, a presigned S3 upload, WebRTC media or a call from another internal service. Section 8 steps name it only where it does something the design relies on.
+- **By default, put an `API Gateway & LB` node between the client and our services**, even in a small system: `GW["<b>API Gateway & LB</b><br/>auth, routing, load balancing"]`. Client traffic can skip it when there's a reason, such as a CDN download, a presigned S3 upload or WebRTC media. Decide server-to-server calls case by case: a partner calling our public API goes through it, while another team's backend on the same private network can call the service directly. Section 8 steps name it only where it does something the design relies on.
 - **Color by kind** with `classDef` (client, our services, stores, external systems), with a one-line legend below. Call the client `Client`, and write "external" on systems other teams own.
 - **Label an arrow** only if what it carries isn't obvious. Use `flowchart TB` if left to right would be more than about 5 nodes wide, since GitHub shrinks wide diagrams until the text is hard to read.
 
@@ -101,7 +101,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
 1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met, leave it out.
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
-3. **Entry point:** if an arrow in the diagram goes straight from the client or an external caller to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
+3. **Entry point:** if an arrow in the diagram goes straight from the client to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
 4. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
 5. **Clarity:** a newcomer could follow every name and step.
 6. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
