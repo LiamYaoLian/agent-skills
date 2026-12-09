@@ -45,7 +45,7 @@ Assumed numbers, with expected growth already included.
 - **Data:**
   - **~2,000 files** and **~4 GB** per user (average file ~2 MB); files up to 50 GB.
   - Content-defined chunks average ~1 MB (min 256 KB, max 8 MB); a 50 GB file is **~50k chunks**.
-  - Deleted files and old versions are kept 30 days; current files until the user deletes them.
+  - The content of deleted files and old versions is kept 30 days; the record that a file was deleted is kept for good.
 - **Fixed limits:** runs on AWS with S3 for file content; clients for Windows, macOS, Linux, iOS and Android.
 
 ## 5. API
@@ -68,7 +68,7 @@ Assumed numbers, with expected growth already included.
 - **Move or rename:** `PATCH /files/{file_id} {path} -> {seq}`. `version` stays the same, so it **never conflicts with an edit**; of two concurrent moves, **the last wins**. 409 if `path` is taken, 404 if the file was deleted.
 - **Batch:** `POST /files:batch {ops:[put | delete | move] // up to 100} -> {results:[{file_id, version, seq}]}`. **One transaction**, for sync bursts and folder renames (a folder is only a path prefix, so each file in it moves). **One failing op rejects the batch.**
 - **Paging chunk lists:** **page numbers** (1,000 per page), since a version never changes and pages can be fetched in parallel.
-- **Paging `/changes`:** **a cursor** (up to 1,000 entries), since a file that changes during paging moves to a higher `seq` and shows up again, **never skipped**. 410 if the device may have missed a delete (FR3 edge cases).
+- **Paging `/changes`:** **a cursor** (up to 1,000 entries), since a file that changes during paging moves to a higher `seq` and shows up again, **never skipped**.
 - **Access:** signed bearer token on every call; another user's `file_id` gets **404**. Upload URLs last 15 min and accept **only bytes with that SHA-256**; download URLs last 5 min.
 
 </details>
@@ -76,8 +76,8 @@ Assumed numbers, with expected growth already included.
 ## 6. Database Schema
 | Store / table | Fields |
 |---|---|
-| Postgres `change_counters` | user_id (PK, shard key), next_seq (number for the user's next change), purged_through_seq (highest `last_seq` among purged tombstones) |
-| Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user among live files), latest_version, size, last_seq (`seq` of its latest change; indexed with user_id for `/changes`), deleted_at (a deleted file stays 30 days as a tombstone, so devices see the delete) |
+| Postgres `change_counters` | user_id (PK, shard key), next_seq (number for the user's next change) |
+| Postgres `files` | user_id (shard key) + file_id (PK), path (unique per user among live files), latest_version, size, last_seq (`seq` of its latest change; indexed with user_id for `/changes`), deleted_at (set on delete; the row is never removed, so every device can learn of it) |
 | Postgres `file_versions` | user_id (shard key) + file_id + version (PK), chunk_hashes (ordered SHA-256 list), size, created_at |
 | Postgres `user_chunks` | user_id (shard key) + chunk_hash (PK), refcount (committed versions that list it), uploaded_at (null until its upload lands), zero_since (when refcount last became 0, or an upload last asked for it) |
 | S3 `chunks/{user_id}/{sha256}` | one chunk; Intelligent-Tiering; versioning on, deleted objects recoverable for 30 days |
@@ -156,15 +156,15 @@ sequenceDiagram
 3. **Reconnect:** the client always calls `GET /changes` first, so **a lost nudge only delays a change**.
 
 <details>
-<summary>Edge cases: deletes, moves, very old cursors</summary>
+<summary>Edge cases: deletes, moves, long-offline devices</summary>
 
 - **Delete vs. edit:** a delete that gets 409 lost to a newer edit: **the edit wins**, and the client downloads it back.
 - **Move to a taken path:** 409, so the client uses **a conflicted-copy name**. Deletes and moves commit like FR1 step 4, without the chunk work.
 - **Path still held locally** by another file: that file gets **a temporary name** first.
 - **Unsynced local edits** to a file that changed remotely: **a conflict** (step 1).
 - **Crash while applying a page:** applying it again is **harmless**. The device's own changes already match its local database, so they need no work.
-- **Very old cursor:** deleted files are purged after **30 days**. A cursor below `purged_through_seq` may have missed a delete, so it gets **410** and the client lists everything from `cursor=0`.
-- **Reading that listing:** synced before but missing → **deleted**; no sync record → new locally, **upload**. The listing's cursor carries the `purged_through_seq` from when it started, so earlier purges **don't cause another 410**.
+- **Long-offline device:** delete records are never removed, so **a cursor never expires**. At ~300 B each, they add at most ~22 TB a year (~3% of metadata), even if all 200M commits a day created files that were later deleted.
+- **New device:** it starts at `cursor=0` and **ignores deletes** of files it never had.
 
 </details>
 
