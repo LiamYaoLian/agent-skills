@@ -105,14 +105,14 @@ flowchart LR
 The Metadata Service calls the User Service for the user's `shard_id` and routes to that shard.
 
 **FR1 Upload** (decisions 1, 2, 3)
-1. **Chunk:** the client cuts the file where a rolling hash of the content says to, so an insert changes only nearby chunks, and hashes each chunk with SHA-256.
-2. **Ask:** `POST /chunks/upload-urls` returns presigned URLs for only the chunks the server doesn't have.
-3. **Upload:** the client PUTs 4 chunks at a time to S3. An S3 event (via SQS) sets each chunk's `uploaded_at`. After a crash, the client repeats step 2 and sends what's still missing.
+1. **Chunk:** the client cuts the file where a **rolling hash of the content** says to, so an insert **changes only nearby chunks**, and hashes each chunk with SHA-256.
+2. **Ask:** `POST /chunks/upload-urls` returns presigned URLs for **only the chunks the server doesn't have**.
+3. **Upload:** the client PUTs 4 chunks at a time **straight to S3**. An S3 event (via SQS) sets each chunk's `uploaded_at`. After a crash, the client repeats step 2 and **sends only what's still missing**.
 4. **Commit:** `PUT /files/{path}`, in **one shard transaction**:
-   1. Bump `latest_version` only where it equals `base_version`; 0 rows updated → 409.
-   2. Lock the `user_chunks` rows, check that every chunk was uploaded, and add 1 to each `refcount`.
-   3. Insert the `file_versions` row and give the file the user's next `seq`.
-5. **Nudge:** once the synchronous replica has the commit, respond and publish "changed" to Redis.
+   1. Bump `latest_version` **only where it equals `base_version`**; 0 rows updated → **409**.
+   2. **Lock the `user_chunks` rows**, check that every chunk was uploaded, and **add 1 to each `refcount`**.
+   3. Insert the `file_versions` row and give the file the user's **next `seq`**.
+5. **Nudge:** once the **synchronous replica** has the commit, respond and **publish "changed"** to Redis.
 
 <details>
 <summary>Edge cases: new files, late S3 events, abandoned uploads</summary>
@@ -126,8 +126,9 @@ The Metadata Service calls the User Service for the user's `shard_id` and routes
 </details>
 
 **FR2 Download**
-1. The Metadata Service returns the version's chunk list with CDN signed URLs. It reads a replica, or the primary if that version hasn't replicated yet.
-2. The client skips chunks it already has, fetches the rest 4 at a time, verifies each SHA-256, writes a temp file, and renames it into place.
+1. **List:** the Metadata Service returns the version's chunk list with **CDN signed URLs**. It reads **a replica**, or the primary if that version hasn't replicated yet.
+2. **Fetch:** the client **skips chunks it already has**, downloads the rest 4 at a time, and verifies each SHA-256.
+3. **Replace:** it writes a **temp file, then renames it into place**, so no one opens a half-written file.
 
 **FR3 Sync** (decisions 3, 4)
 
@@ -151,8 +152,8 @@ sequenceDiagram
   B->>B: download missing chunks (FR2), advance cursor
 ```
 
-1. **Local change:** the client commits it with the last synced version as `base_version`. On 409, it saves its copy as `name (conflicted copy, device, date)`, uploads that as a new file, and downloads the server's version.
-2. **Remote change:** on a nudge, the client reads `GET /changes` and makes each file match, in `seq` order: deleted → OS trash; newer version → download (FR2); different path → rename. The cursor advances only after the whole page is applied.
+1. **Local change:** the client commits it with the **last synced version as `base_version`**. On 409, it saves its copy as a **conflicted copy** (`name (conflicted copy, device, date)`), uploads that as a new file, and downloads the server's version.
+2. **Remote change:** on a nudge, the client reads `GET /changes` and makes each file match, **in `seq` order**: deleted → OS trash; newer version → download (FR2); different path → rename. The cursor advances **only after the whole page is applied**.
 3. **Reconnect:** the client always calls `GET /changes` first, so **a lost nudge only delays a change**.
 
 <details>
