@@ -30,9 +30,9 @@ The rest of the doc shows how these work. Folded blocks hold edge cases and rout
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
 | 1 | Controllers need a conflict **before** it happens. | Every second, **compare the predicted paths of all pairs**, 120 s ahead. | Searching for aircraft within 3 NM: by then, separation is already lost. | Paths are assumed straight: late alerts in turns, false ones when a climb is about to level off |
-| 2 | Screens and alerts can't wait for a database. | **One service holds all live positions in memory**, checks conflicts and feeds the screens. It reads from Kafka; **the database is off the live path**. | Polling a database: if it slows down, so do the alerts. Positions in Redis: 500 aircraft fit in one process, and Redis is one more thing to fail. | Every instance handles all aircraft |
+| 2 | Screens and alerts can't wait for a database, or for each other. | **Display, conflict checks and storage are separate Kafka consumers.** The first two keep all live positions **in memory**, so **the database is off the live path**. | One service for display and checks: a stuck check would freeze the screens. Polling a database: if it slows down, so do the alerts. Positions in Redis: 500 aircraft fit in one process, and Redis is one more thing to fail. | Two services track the same positions, with shared code |
 | 3 | A broken pipeline looks just like a quiet sky. | **Heartbeats travel the same path as reports**, and **the screen itself** warns when they get old. | Watching Kafka consumer lag: it stays at 0 when reports stop arriving. | A brief stall shows a warning |
-| 4 | Connections and servers fail mid-stream. | **Every connection starts with a full snapshot**, and **two instances** each hold the full picture. | Replaying missed messages: needs sequence numbers, to deliver positions that are already old. | A few seconds without updates while a screen reconnects |
+| 4 | Connections and servers fail mid-stream. | **Every connection starts with a full snapshot**, and **two instances** of each live service hold the full picture. | Replaying missed messages: needs sequence numbers, to deliver positions that are already old. | A few seconds without updates while a screen reconnects |
 
 ## 4. Constraints
 Assumed numbers for one facility, with expected growth already included.
@@ -72,6 +72,7 @@ Assumed numbers for one facility, with expected growth already included.
 | Store / table | Fields |
 |---|---|
 | Kafka `position_reports` (one partition, so reports and heartbeats stay in order; ~225 KB/s is far below its limit) | aircraft_id, flight_number, position, station_id. Heartbeats: station_id, heard_at |
+| Kafka `conflict_checks` (one message per check, even if it finds nothing) | detector_id, data_as_of (newest heartbeat the check had seen), alerts: [aircraft_ids, type, seconds_to_violation] |
 | Postgres `track_points` (TimescaleDB extension, partitioned by hour) | aircraft_id + report_time (PK), lat, lng, altitude, speed, heading |
 | Postgres `flight_plans` | flight_id (PK), flight_number + departure_time (index), aircraft_type, origin, destination |
 | Postgres `zones` | zone_id (PK), boundary, min_separation_nm (3 or 5), interval_s |
@@ -83,7 +84,10 @@ flowchart TB
   GS(["<b>Ground stations</b><br/>external, relay aircraft reports"])
   IN["<b>Ingest Service</b><br/>validates reports"]
   K[("<b>Kafka</b><br/>position reports")]
-  AS["<b>Airspace Service</b><br/>live positions,<br/>conflict checks"]
+  DS["<b>Display Service</b><br/>pushes live positions<br/>and alerts"]
+  CD["<b>Conflict Detector</b><br/>checks all pairs"]
+  KA[("<b>Kafka</b><br/>conflict checks")]
+  AW["<b>Alert Writer</b><br/>stores alerts"]
   CL(["<b>Client</b>"])
   HW["<b>History Writer</b><br/>stores tracks"]
   PG[("<b>Postgres</b><br/>tracks, plans,<br/>zones, alerts")]
@@ -91,9 +95,11 @@ flowchart TB
   FP(["<b>Flight plan system</b><br/>external"])
 
   GS --> IN --> K
-  K --> AS -->|positions, alerts| CL
+  K --> DS --> CL
+  K --> CD --> KA
   K --> HW --> PG
-  AS -.->|saves alerts| PG
+  KA --> DS
+  KA --> AW --> PG
   CL -->|looks up a flight| FS
   FP -->|flight plans| FS
   FS --> PG
@@ -104,8 +110,8 @@ flowchart TB
   classDef store fill:#fef3c7,stroke:#d97706,color:#222222
   class GS,FP external
   class CL client
-  class IN,AS,HW,FS service
-  class K,PG store
+  class IN,DS,CD,HW,AW,FS service
+  class K,KA,PG store
 ```
 Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned by other teams.
 
@@ -116,24 +122,26 @@ Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned
 3. **Configure:** a supervisor's `PUT` updates the interval in `zones`, and the ground station team passes it on to aircraft.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
-1. **Update:** both Airspace Service instances read **all** reports and keep **the newest per aircraft**, by `report_time`.
+1. **Update:** both Display Service instances read **all** reports and keep **the newest per aircraft**, by `report_time`.
 2. **Push:** a screen connects to either one and gets **a full snapshot, then changes** every 250 ms.
 3. **Estimate:** after 3 missed intervals, the position is **estimated from the last course**. After 60 s, the aircraft is marked `lost` but **stays on screen** for 10 min.
-4. **Warn:** if positions or alerts are **over 4 s old**, or nothing arrives for 4 s, the screen shows a warning and **reconnects to the other instance**.
+4. **Warn:** if positions or alerts are **over 4 s old**, or nothing arrives for 4 s, the screen shows a warning and **tries the other Display Service instance**.
 
-**FR3 Detect separation violations** (decision 1)
-1. **Align:** every second, each instance moves all aircraft that aren't `lost` to **the same instant**, using speed, heading and recent climb rate.
+**FR3 Detect separation violations** (decisions 1, 2)
+1. **Align:** both Conflict Detector instances also read all reports. Every second, each moves all aircraft that aren't `lost` to **the same instant**, using speed, heading and recent climb rate.
 2. **Solve:** for **every pair**, it calculates when they will be too close horizontally and when vertically. **If the two periods overlap** within 120 s, that's a conflict.
-3. **Alert:** the next push carries it to **every screen**. It's saved to `conflict_alerts` **in the background**.
+3. **Publish:** it writes the result to Kafka `conflict_checks`, **even if it found nothing**, so a stopped detector is noticed.
+4. **Alert:** the Display Service pushes every conflict that **either detector** reports to **all screens**. Separately, the Alert Writer saves it to `conflict_alerts`.
 
 <details>
-<summary>Edge cases: backlogs, restarts, flicker, saving once, zone data</summary>
+<summary>Edge cases: backlogs, restarts, flicker, duplicate alerts, a stopped detector, zone data</summary>
 
 - **Backlog after a network stall:** ground stations send **only each aircraft's latest report**.
-- **Restart:** an instance **replays the last 10 min** of Kafka before accepting screens, so `lost` aircraft are still there.
+- **Restart:** a Display Service or Conflict Detector instance **replays the last 10 min** of reports before it starts work, so `lost` aircraft are still there.
 - **Flicker:** an alert appears on the first check that finds it and clears after **3 checks in a row** without it.
-- **Saving once:** both instances find the same conflict, but **only the one holding a Postgres lock** saves it.
-- **Zones** are cached in memory. If Postgres is down at startup, an instance uses **5 NM everywhere**, the safer value.
+- **Saving once:** both detectors report the same conflict, so the Alert Writer keeps **one open row per pair** and closes it when neither reports it.
+- **One detector stops:** its last result is **ignored after 4 s**, so its old alerts don't stay on screen.
+- **Zones** are cached in memory. If Postgres is down at startup, a detector uses **5 NM everywhere**, the safer value.
 
 </details>
 
@@ -144,12 +152,12 @@ Green: client. Blue: our services. Yellow: stores. Gray: external systems, owned
 ## 9. Deep Dive
 
 ### Component tech choices
-In-memory positions and keeping the database off the live path are decision 2. The rest could be swapped without changing the design:
+Separate consumers, in-memory positions and keeping the database off the live path are decision 2. The rest could be swapped without changing the design:
 
 <details>
 <summary>Routine choices: Kafka, TimescaleDB, SSE, gRPC</summary>
 
-- **Stream: Kafka**, not direct calls from the Ingest Service. A restarted instance can **replay what it missed**, and a slow History Writer doesn't hold up the screens.
+- **Stream: Kafka**, not direct calls from the Ingest Service. Each consumer reads **at its own pace** and can **replay what it missed**.
 - **Tracks: TimescaleDB**, not Cassandra. It's a Postgres extension, so there's **one database to run**, and dropping old hours is cheap.
 - **Push: SSE**, not WebSocket. Every screen gets the same data, so traffic is **one-way**.
 - **Reports: gRPC**, not WebSocket. Both ends are servers owned by different teams, and gRPC gives them **a typed contract**.
@@ -166,15 +174,16 @@ The main risk is **an aircraft that doesn't fly straight**. Predictions are redo
 | **The two aircraft are in zones with different distances.** | Use **the larger one**. | The smaller: alerts too late. |
 | **False alerts when a climb levels off.** | Accepted: **a false alert is safer than a missed one**. Track the rate, since too many teach controllers to ignore them. | Assuming aircraft level off as planned: misses the ones that don't. |
 
-### Fault tolerance: no silent failure (decisions 3, 4)
+### Fault tolerance: no silent failure (decisions 2, 3, 4)
 The main risk is **a screen that looks normal but is out of date**. Heartbeats cover every step from ground station to screen, so a stop anywhere triggers the warning in FR2 step 4.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **An Airspace Service instance crashes or hangs.** | Its screens **reconnect to the other instance**, which already has everything in memory. (If an Ingest Service instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | A standby that loads state on failover: a longer gap. |
-| **The same bad report crashes both instances**, since both read it. | **Each report is handled in isolation**: one that fails is skipped and counted. Page on the first. | Restart and retry: it crashes on the same report again. |
+| **A Display Service instance crashes or hangs.** | Its screens **reconnect to the other instance**, which already has everything in memory. (If an Ingest Service instance fails, ground stations reconnect the same way.) Page when an instance is down for 30 s. | A standby that loads state on failover: a longer gap. |
+| **A Conflict Detector instance crashes or hangs.** | **The other one's alerts still arrive**, and positions aren't affected. If both stop, screens keep showing positions and warn that alerts are old. | One detector with failover: no alerts until it takes over. |
+| **The same bad report crashes every consumer**, since all read it. | **Each report is handled in isolation**: one that fails is skipped and counted. Page on the first. | Restart and retry: it crashes on the same report again. |
 | **One ground station goes silent.** | Screens list it in **`silent_stations`**. Aircraft no other station hears show as `estimated`, then `lost`. Page after 10 s. | Hiding silent aircraft: they're still in the air. |
-| **Postgres is down.** | **Positions and alerts continue**; lookups and interval changes fail. Afterwards, the History Writer catches up from Kafka, and alerts held in memory are saved. Warn when it's over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
+| **Postgres is down.** | **Positions and alerts continue**; lookups and interval changes fail. Afterwards, the History Writer and Alert Writer **catch up from Kafka**. Warn when either is over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
 
 **Assumed:** Kafka (3 brokers) stays up. If it doesn't, screens show the warning and controllers fall back to manual procedures.
 
