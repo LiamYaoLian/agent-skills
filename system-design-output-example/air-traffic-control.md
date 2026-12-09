@@ -68,7 +68,7 @@ Server messages contain:
 
 - **Past alerts:** `GET /alerts?from&to&cursor -> {alerts, next_cursor}`, 100 per page.
 - **Paging:** **a cursor** (the last item's time), since new rows keep arriving. Tracks return up to 5,000 positions per page.
-- **Access:** **controllers only**, identified by the facility's login.
+- **Access:** **controllers only**; the API Gateway checks the facility's login.
 
 </details>
 
@@ -89,25 +89,28 @@ Server messages contain:
 ```mermaid
 flowchart TB
   GS(["<b>Ground stations</b><br/>external, relay aircraft reports"])
+  CL(["<b>Client</b>"])
+  GW["<b>API Gateway & LB</b><br/>auth, routing, load balancing"]
   IN["<b>Ingest Service</b><br/>validates reports"]
   K[("<b>Kafka</b><br/>position reports")]
   PU["<b>Position Updater</b><br/>keeps the latest positions"]
   RD[("<b>Redis</b><br/>latest positions<br/>and alerts")]
   DS["<b>Display Service</b><br/>pushes live positions<br/>and alerts"]
   CD["<b>Conflict Detector</b><br/>finds aircraft too close"]
-  CL(["<b>Client</b>"])
   HW["<b>History Writer</b><br/>stores tracks"]
   PG[("<b>Postgres</b><br/>tracks, plans,<br/>zones, alerts")]
-  FS["<b>Flight Service</b><br/>flight lookups"]
+  FS["<b>Flight Service</b><br/>flight details and tracks"]
 
-  GS --> IN --> K
+  GS --> GW
+  CL <--> GW
+  GW -->|position reports| IN --> K
   K --> PU --> RD
   RD --> DS
-  DS <-->|viewport, live updates| CL
+  GW <-->|viewport, live updates| DS
   RD <--> CD
   CD -->|alert history| PG
   K --> HW --> PG
-  CL -->|looks up a flight| FS
+  GW -->|flight lookups| FS
   FS --> PG
 
   classDef external fill:#eeeeee,stroke:#888888,color:#222222
@@ -116,7 +119,7 @@ flowchart TB
   classDef store fill:#fef3c7,stroke:#d97706,color:#222222
   class GS external
   class CL client
-  class IN,PU,DS,CD,HW,FS service
+  class GW,IN,PU,DS,CD,HW,FS service
   class K,RD,PG store
 ```
 Green: client. Blue: our services. Yellow: stores. Gray: external, owned by another team.
@@ -128,7 +131,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 3. The **History Writer**, a separate consumer, **saves** them to **Postgres** `track_points`.
 
 **FR2 Show live positions** (decisions 2, 3, 4)
-1. The **Client connects** to the **Display Service** over WebSocket and **sends its viewport**, again on every pan or zoom.
+1. The **Client connects** over WebSocket to a **Display Service** instance picked by the **API Gateway & LB**, and **sends its viewport**, again on every pan or zoom.
 2. The **Display Service sends a full snapshot** of that viewport from **Redis**.
 3. The **Display Service reads Redis** every 250 ms and **pushes** what changed in each client's viewport.
 4. If the data is over 4 s old, the **Client shows a warning** and **reconnects**.
@@ -190,7 +193,7 @@ The main risk is **a screen that looks normal but is out of date**. To catch it,
 | **One ground station goes silent.** | Screens list it in **`silent_stations`**. Aircraft no other station hears show as `estimated`, then `lost`. Page after 10 s. | Hiding silent aircraft: they're still in the air. |
 | **Postgres is down.** | **Positions and alerts continue**, since the detector keeps `zones` in memory; lookups fail. Afterwards, the History Writer **catches up from Kafka**, and the detector **retries unsaved alerts** from memory (a restart loses them from the history only). Warn when either is over 5 min behind. | Saving an alert before showing it: no database, no alerts. |
 
-**Assumed:** Kafka (3 brokers) stays up. If it doesn't, screens show the warning and controllers fall back to manual procedures.
+**Assumed:** Kafka (3 brokers) and the API Gateway & LB (2 instances) stay up. If either doesn't, screens show the warning and controllers fall back to manual procedures.
 
 ### Performance
 Reading live positions from Redis (decision 2) meets the 1 s and 2 s targets. Tracks come from **one index range scan**, by aircraft and time.
