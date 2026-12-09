@@ -7,14 +7,14 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **FR2** A user downloads a file from any device.
 - **FR3** A user's desktop devices sync automatically: a change on one device appears on the others.
 - **Out of scope:** sharing files and folders, public links, teams, real-time co-editing, search, previews, version-history UI, quotas and billing, LAN sync, background sync on mobile.
-- **Assumption:** identity, auth tokens and `user_id → shard_id` live in a User Service owned by another team; this design only caches `shard_id` from that service.
+- **Assumption:** identity, auth tokens and `user_id → shard_id` live in a User Service owned by another team; this design calls that service for `shard_id` on every request.
 
 ## 2. Non-Functional Requirements
 
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): CP, strong** — served from that shard's primary (chunks are immutable and named by hash). **Sync to other devices (FR3): eventual** — devices catch up via `changes` in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
+| **Consistency vs. availability** | **Metadata commit (FR1, FR3 uploads): CP.** If the user's shard primary is unreachable, the commit fails and the client retries later — we do not accept a write on a reachable-but-stale replica. **Metadata read / download (FR2): AP** — served from any replica of the user's shard, falling back to the primary when that version hasn't replicated yet. A committed version's chunk list never changes, so a lagging replica returns the right answer or none, never a wrong one; only a request for the latest version (browser `/content` without `version`) can be a few seconds stale. **Sync to other devices (FR3): eventual** — devices catch up via `changes` in commit order; an offline device keeps serving its local copy (client-side availability, not an AP choice on the metadata store). |
 | **Performance** | Metadata API p99 < 200 ms (commit p99 < 300 ms for files ≤ 100 MB). **Sync:** a change reaches other online desktop devices (they start downloading) within 10 s at p99. **Transfers:** saturate the client's bandwidth, and send only changed chunks. |
 
 **Picked**
@@ -54,7 +54,7 @@ A file hosting service: users store files in the cloud and have them synced acro
 - **FR3** `GET /changes?cursor -> {entries:[{seq, file_id, path // in the user's Dropbox after the op; a move finds the old path by file_id, op: put|delete|move, version, chunk_hashes, device_id}], cursor, has_more}`: up to 1,000 entries; 410 if the cursor is older than 30 days.
 - **FR3** `GET /files?cursor -> {entries, next_cursor, changes_cursor // where /changes continues after the listing}`: full listing for a new device or after a 410.
 - **FR3** `GET /events -> text/event-stream` of `{changed: true}` events.
-- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a change `seq`) seeks in the index. Signed bearer token on every call; the gateway resolves `shard_id` from the User Service (cached); another user's `file_id` gets 404.
+- Cursors, not page numbers: new rows arrive during paging, and a cursor (the last `file_id` listed, or a change `seq`) seeks in the index. Signed bearer token on every call; the gateway gets `shard_id` from the User Service; another user's `file_id` gets 404.
 
 ## 5. Database Schema
 | Store / table | Fields |
@@ -92,12 +92,12 @@ flowchart LR
 ## 7. How Each Functional Requirement Works
 **FR1 Upload** (`POST /chunks/upload-urls`, `PUT` chunks, `PUT /files/{path}`)
 1. The client splits the file with **content-defined chunking** (a rolling hash cuts where the fingerprint matches a mask): average ~1 MB, min 256 KB, max 8 MB. Each chunk is hashed with SHA-256. An insert or edit only changes nearby chunks; later bytes keep the same hashes, so devices already holding them skip the transfer.
-2. `POST /chunks/upload-urls`: the Metadata Service routes by `shard_id` from the User Service cache and inserts a `user_chunks` row (`refcount = 0`, `zero_since` = now) for each hash it hasn't seen; rows already there with `refcount = 0` get `zero_since` reset to now, so a client that keeps resuming keeps its chunks out of cleanup. A chunk is **missing** unless the user already references it (`refcount > 0`) or its `uploaded_at` is set (an interrupted upload). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes. An S3 event notification (via SQS) on each PUT sets that chunk's `uploaded_at`, so this call reads the database instead of HEADing S3: for a 50 GB file, ~50k HEADs saved on every resume.
+2. `POST /chunks/upload-urls`: the Metadata Service routes by the `shard_id` the gateway got from the User Service and inserts a `user_chunks` row (`refcount = 0`, `zero_since` = now) for each hash it hasn't seen; rows already there with `refcount = 0` get `zero_since` reset to now, so a client that keeps resuming keeps its chunks out of cleanup. A chunk is **missing** unless the user already references it (`refcount > 0`) or its `uploaded_at` is set (an interrupted upload). Each missing chunk gets a presigned PUT bound to its SHA-256, so S3 rejects other bytes. An S3 event notification (via SQS) on each PUT sets that chunk's `uploaded_at`, so this call reads the database instead of HEADing S3: for a 50 GB file, ~50k HEADs saved on every resume.
 3. The client PUTs up to 4 chunks at a time straight to S3, retrying a failed chunk with backoff. After a crash or network loss it calls `POST /chunks/upload-urls` again and sends only what's still missing.
 4. `PUT /files/{path}`, in one shard transaction: lock the `files` row and check `latest_version = base_version` (else 409); take each new chunk's `user_chunks` row lock; a chunk with `refcount = 0` needs `uploaded_at` set, and only one still null (its S3 event not yet arrived, usually the last few) is HEADed in S3 (gone → 400 `missing_chunks`); insert the `file_versions` row, with `chunk_offsets` summed from the chunks' `user_chunks.size`; set `latest_version`; add 1 to each distinct chunk's `refcount`; take `seq` by incrementing `change_counters.next_seq`; insert the `changes` row. The commit is acknowledged once the synchronous replica has it.
 
 **FR2 Download** (`GET /files/{id}/versions/{version}/chunks`)
-1. The Metadata Service reads the version's chunk list from the caller's shard (404 if the file isn't theirs) and returns it with CDN signed URLs.
+1. The Metadata Service reads the version's chunk list from a replica of the caller's shard, or from the primary if the replica doesn't have that version yet (404 if the file isn't theirs), and returns it with CDN signed URLs. Downloads keep working while the primary fails over.
 2. The client skips chunks it already has (its local chunk index), fetches the rest 4 at a time through the CDN (a miss reads S3), verifies each SHA-256, writes them to a temp file, and renames it into place.
 3. Browsers call `GET /files/{id}/content`: the Download Service does steps 1–2 on the server and streams the bytes in order. With a `Range` header it binary-searches `chunk_offsets`, fetches only the chunks covering the range, trims the first and last, and returns 206, so seeking in a 50 GB video reads a few MB, not the file.
 
