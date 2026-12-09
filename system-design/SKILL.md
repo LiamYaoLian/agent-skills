@@ -99,4 +99,4 @@ Reread the doc as a reviewer and fix what breaks the rules above. In particular:
 3. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
 4. **Clarity:** a newcomer could follow every name and step.
 5. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
-6. **Length:** under ~3,000 words, tables, diagrams and folded blocks included. If it's over, cut working, repeats and standard practice first.
+6. **Length:** aim for under ~3,000 words, tables, diagrams and folded blocks included. If it's over, cut working, repeats and standard practice. If it's still over, leave it: go past 3,000 rather than cut a key decision, a main flow or a major risk.
