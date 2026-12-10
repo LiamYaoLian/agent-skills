@@ -8,7 +8,7 @@
 - **FR5** Users request **asynchronous downloads** of historical aggregates over large time ranges.
 - **Assumptions:**
   - A **cell** is a ~0.7 km² hexagon from H3, a public map grid. A **tile** is the ~250 km² hexagon around 343 cells.
-  - A city is a fixed list of tiles, maintained by the operations team.
+  - A city is a fixed list of tiles, in a config file from the operations team.
   - Data between 20 and 60 minutes old is served by neither FR3 nor FR4.
 - **Out of scope:** dispatch, demand heatmaps, surge pricing, tracking one driver, deciding who is eligible (the Driver State Service, another team's), own user/auth.
 
@@ -31,7 +31,7 @@
 | 1 | A driver sends ~12 updates a minute, sometimes twice, and may cross several cells. | Count each driver **once per minute, in their last cell**. | Counting updates: ~12× too high. Counting every cell they touched: more drivers than exist. | A cell a driver only passed through doesn't show them |
 | 2 | An update must show within 3 s, but a minute takes 60 s to finish. | **Show the minute while it fills**: every second, write a **frame** (the driver count of each non-empty cell) for each changed tile. It holds **full counts** and replaces the last one. | Waiting for the minute to end: over 60 s. Writing +1/−1 changes: a resend after a crash counts twice. | The newest minute is too low for its first ~5 s, until every driver has reported |
 | 3 | 200k viewers look at different viewports. | Build frames **per tile**, not per viewer. Keep the last 20 minutes in **Redis**, which also **notifies Live Service nodes** of new frames (pub/sub), so any node can serve any viewer. | One result per viewport: up to 200k to build every second. Frames in Kafka and in every node's memory: a restarted node must reread ~1 GB to rebuild ~50 MB. | Viewers also get cells just outside their view; pub/sub can lose a message, so nodes recheck Redis |
-| 4 | The live map must be fast, but history must be complete and recountable. | **Count history separately, from raw updates kept in S3.** | Saving live frames as history: it would miss late updates, and a counting bug couldn't be repaired. | Two sets of counting rules, which can differ slightly; 13 months of driver movements to protect |
+| 4 | The live map must be fast, but history must be complete and recountable. | **Count history separately, from raw updates kept in S3.** | Saving live frames as history: it would miss late updates, and a counting bug couldn't be repaired. | Two sets of counting rules, which can differ slightly; 13 months of driver movements to protect, by cell, not exact position |
 | 5 | Analysts must never see a half-loaded window, or old and new counts mixed after a recount. | Count in **10-minute slices**, each under a new `run_id`. A slice becomes visible when **`history_slices` points to that run**. | Overwriting rows in place: queries would see a mix. Hourly slices: 10:00–10:05 is needed at 11:05, 5 min after its hour ends. | A window with an uncounted slice gets 503 |
 | 6 | Device clocks can be wrong, so which minute does an update belong to? | The minute of the **server's receive time**. | Device time: a wrong clock puts a driver in the wrong minute. | Network delay can move an update into the next minute |
 
@@ -43,7 +43,7 @@ Growth is included. Driver numbers are given; the rest are assumptions.
   - **200k live viewers** connected at peak; 5k live reads/s.
   - 50 history queries/s; 1,000 exports/day.
 - **Data:**
-  - An update is ~200 B (~50 B in compressed Parquet). ~150k non-empty cells at peak (60k average), ~5k of them in the largest city.
+  - An update is ~100 B (~50 B in compressed Parquet). ~150k non-empty cells at peak (60k average), ~5k of them in the largest city.
   - Raw updates and 1-minute counts are kept **13 months**, to compare a month with the same month last year.
 
 ## 5. API
@@ -53,8 +53,8 @@ Growth is included. Driver numbers are given; the rest are assumptions.
 - `POST /drivers/me/locations {latitude, longitude, accuracy_meters, device_time} -> 202`. 403 if not eligible. The app **never retries**: its next update replaces this one.
 
 **Live map (FR3)**
-- `GET /heatmap/live?area -> {newest_minute, updated_at // last write by Flink, frames}`: the last 20 minutes, including the current one, at most 60 tiles.
-- `WS /heatmap/live/stream?area -> frame`: the last 20 minutes, then **only the cells that changed**, each with its new count. `newest_minute` and `updated_at` follow every 10 s and when a minute starts.
+- `GET /heatmap/live?area -> {updated_at // last write by Flink, frames}`: the last 20 minutes, including the current one, at most 60 tiles.
+- `WS /heatmap/live/stream?area -> frame`: the last 20 minutes, then **only the cells that changed**, each with its new count. `updated_at` follows every 10 s and when a minute starts.
 
 **History (FR4)**
 - `GET /heatmap/history?area&from&to&granularity=1m|1h&cursor -> {buckets: [{bucket_start, cells: [{cell, drivers // 1h: average per minute}]}], next_cursor}`. 400 if `to` is less than 1 hour ago; **503** if a slice isn't counted yet.
@@ -78,16 +78,12 @@ Growth is included. Driver numbers are given; the rest are assumptions.
 ## 6. Database Schema
 | Store / table | Fields |
 |---|---|
-| Kafka `driver_status` (external, from the Driver State Service) | driver_id (key), eligible (online and allowed on the map). Compacted (keeps the latest message per key) |
-| Kafka `driver_locations` | driver_id (partition key), latitude, longitude, cell, received_at (server time). Kept 3 days |
-| Redis `live_tile:{tile}` (hash) | minute mod 20 (field, so a new minute overwrites an old one) → {minute, cells [{cell, drivers}]}. No expiry |
-| Redis `live_status` | newest_minute, updated_at |
-| S3 `raw_locations/{10-minute slice}/` | the fields of `driver_locations`, in Parquet. Kept 13 months |
-| ClickHouse `heatmap_1m` | tile + minute (sort key), run_id, cells [{cell, drivers}]. Kept 13 months |
-| Postgres `history_slices` | slice_start (PK), run_id (the visible run), lease_until |
-| Postgres `export_jobs` | export_id (PK), requested_by (index), city_ids, from, to, granularity, status, lease_until, attempts, created_at |
-| Postgres `city_tiles` | city_id + tile (PK) |
-| S3 `exports/{export_id}/{day}.parquet` | bucket_start, cell, drivers. Deleted after 7 days |
+| Kafka `driver_locations`, saved to S3 `raw_locations/{slice}/` | driver_id (partition key), cell, received_at (server time). Kept 3 days in Kafka, 13 months in S3 (Parquet) |
+| Redis `live_tile:{tile}:{minute}` | cells [{cell, drivers}]. Expires after 2 h |
+| Redis `live_updated_at` | time of Flink's last write |
+| ClickHouse `heatmap_1m` | tile + minute + cell (sort key), drivers, run_id. Kept 13 months |
+| Postgres `history_slices` | slice_start (PK), run_id (the visible run) |
+| Postgres `export_jobs`, with files in S3 `exports/{export_id}/` | export_id (PK), requested_by (index), city_ids, from, to, granularity, status, attempts, created_at. Files are deleted after 7 days |
 
 ## 7. High-Level Architecture
 ```mermaid
@@ -104,13 +100,13 @@ flowchart TB
   S3[("<b>S3</b><br/>raw updates, export files")]
   CH[("<b>ClickHouse</b><br/>counts and serves history")]
   HS["<b>History Service</b><br/>queries, counting, exports"]
-  PG[("<b>Postgres</b><br/>slices, export jobs, cities")]
+  PG[("<b>Postgres</b><br/>slices, export jobs")]
 
   C <--> GW
   GW --> IS
   GW <--> LS
   GW --> HS
-  DS -->|driver_status| IS
+  DS -->|status changes| IS
   IS --> KL
   KL --> F --> R
   R <--> LS
@@ -133,8 +129,8 @@ Blue: client. Green: our services. Yellow: queues and stores. Gray: external. No
 ## 8. How Each Functional Requirement Works
 
 **FR1 Publish** (`POST /drivers/me/locations`)
-1. The **Ingest Service checks eligibility** in an in-memory copy of `driver_status`, kept current from Kafka.
-2. It **computes the cell**, stamps its receive time (decision 6), **publishes** to **Kafka** `driver_locations`, partitioned by `driver_id`, and returns 202 after Kafka's ack.
+1. The **Ingest Service checks eligibility** in an in-memory copy of driver statuses, kept current from the Driver State Service's Kafka topic.
+2. It **computes the cell**, drops the exact position, stamps its receive time (decision 6), **publishes** to **Kafka** `driver_locations`, partitioned by `driver_id`, and returns 202 after Kafka's ack.
 3. The **S3 Sink** (Kafka Connect), a separate consumer from Flink, **saves** every update to **S3** `raw_locations`, in a folder per 10-minute slice.
 
 <details>
@@ -158,7 +154,7 @@ Blue: client. Green: our services. Yellow: queues and stores. Gray: external. No
 </details>
 
 **FR3 Live map** (`GET /heatmap/live`, `WS /heatmap/live/stream`; decision 3)
-1. Any **Live Service** node **maps the city or viewport to tiles** and **reads their last 20 minutes** from **Redis**, one `HGETALL` per tile.
+1. Any **Live Service** node **maps the city or viewport to tiles** and **reads their last 20 minutes** from **Redis**, one `MGET` per tile.
 2. For a subscription, the node first **subscribes to the tiles' Redis channels**, so it misses nothing after the read, then **sends the 20 minutes** and **caches those tiles** while anyone watches.
 3. When a frame arrives, the **Live Service compares it** with its cached copy, **encodes the changed cells once**, and **pushes the same bytes** to everyone on that tile.
 
@@ -166,13 +162,13 @@ Blue: client. Green: our services. Yellow: queues and stores. Gray: external. No
 <summary>Edge cases: lost messages, empty tiles, stalled pipeline</summary>
 
 - **Lost pub/sub message:** the next frame corrects it. For quiet tiles, nodes **compare their cache with Redis every 30 s**.
-- **Last driver leaves a tile:** the client **shows it empty** once `newest_minute` moves on without a new frame.
-- **Pipeline stalled:** reads return the 20 minutes **up to `newest_minute`**, not up to now, so the map doesn't drain. Clients show **"stale"** when `updated_at` is over 30 s old.
+- **Last driver leaves a tile:** the client **shows it empty** once `updated_at` reaches the next minute without a new frame.
+- **Pipeline stalled:** reads return the 20 minutes **up to `updated_at`**, not up to now, so the map doesn't drain. Clients show **"stale"** when it's over 30 s old.
 
 </details>
 
 **Counting history** (decisions 4, 5; feeds FR4 and FR5)
-1. Once the S3 Sink has saved a whole 10-minute slice, a background worker in the **History Service claims it** with a lease in **Postgres** `history_slices`.
+1. Once the S3 Sink has saved a whole 10-minute slice, a background worker in the **History Service claims it** with a **Postgres** advisory lock (tied to its connection, so it's released if the worker dies).
 2. The worker has **ClickHouse read the slice from S3**, **keep each driver's last update per minute**, **count drivers per cell**, and **insert** the result into `heatmap_1m` under a new `run_id`.
 3. Once every serving replica has the rows, the worker **sets the slice's `run_id`** in **Postgres**, which makes them visible.
 
@@ -184,7 +180,7 @@ A slice is normally visible within 25 minutes. **A recount is the same three ste
 
 **FR5 Export** (`POST /heatmap/exports`, then poll)
 1. The **History Service** applies FR4's checks, **inserts a job** in **Postgres** `export_jobs`, and returns its ID.
-2. A background worker in the **History Service claims the oldest job** with a 5-minute lease, so another can redo it if this one dies. After 3 attempts the job fails and alerts.
+2. A background worker in the **History Service claims the oldest waiting job** with the same kind of lock, so another redoes it if this one dies. After 3 attempts the job fails and alerts.
 3. For each day, the worker has **ClickHouse run FR4's query** and **write one file** straight to **S3**.
 4. The worker **marks the job done**, and status calls return **presigned S3 links** (temporary signed URLs).
 
@@ -217,7 +213,7 @@ Decision 3 rules out one frame per viewport. The other units:
 
 ### Availability: stale rather than blank
 The main risk is **Flink and Redis, which every frame passes through**.
-- **The map goes stale, not blank,** when Flink stops, since Redis data doesn't expire. Flink restarts from its last checkpoint (a saved copy of its state and Kafka position) in ~1 min. **Page when `updated_at` is over 2 min old.**
+- **The map goes stale, not blank,** when Flink stops, since Redis keeps frames for 2 h. Flink restarts from its last checkpoint (a saved copy of its state and Kafka position) in ~1 min. **Page when `updated_at` is over 2 min old.**
 - **Redis fails over to a replica** in seconds. If it loses everything, restart Flink: its state holds the last 20 minutes of counts, and it **writes them all on startup**.
 - **The two paths fail separately.** If Flink stops, history is still counted. If S3, ClickHouse or Postgres stops, the live map keeps working.
 - **The last known eligibility is used** while the Driver State Service is down.
@@ -244,7 +240,7 @@ Naive: count raw updates on each read. Decisions 2 and 3 replace that for the li
 | **Push traffic:** as a minute starts, nearly every cell changes each second for ~5 s: up to 20 KB/s per viewer (the largest city's 5k cells × 4 B). | ~20 Live Service nodes with 10k connections each: at most **1.6 Gbps per node**. After that, **only changed cells** are sent. | Full frames every second: the peak rate all the time. |
 | **A crowded tile:** 25k drivers. | Updates are **spread by driver** first, so the tile's Flink task gets only first reports and cell changes, at most ~5k/s. | Partitioning by cell or city: a busy one overloads its partition. |
 
-The gateway and the Ingest Service scale out. The rest is small: ~50 MB in Redis and, over 13 months, ~70 TB in S3 and ~140 GB in ClickHouse.
+The gateway and the Ingest Service scale out. The rest is small: ~300 MB in Redis and, over 13 months, ~70 TB in S3 and ~140 GB in ClickHouse.
 
 When a Live Service node dies, its 10k viewers reload up to 400 KB each, so clients **reconnect after a random 0–30 s**.
 
