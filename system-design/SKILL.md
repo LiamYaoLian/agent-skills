@@ -10,6 +10,7 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 **Choose the simplest design that meets the requirements.** Start from the naive design, and add a service, store, copy or mechanism only if a requirement or a section 4 number fails without it.
 - **Don't invent the need for it.** If the user gives no scale, assume the smallest scope that is realistic for that system: one facility for air traffic control, not the whole country (but all users for Dropbox). Likewise, don't set targets stricter than the system needs.
 - **Larger scope is a footnote:** say what it would add (more regions, a second full copy) in a line or two at the end of Scalability, and don't design it.
+- **Count mechanisms, not just boxes.** Before removing a store or service, count what its job would add elsewhere (reloading after a restart, catching up, keeping copies in sync). Keep whichever version leaves less to build and explain.
 - **Use a queue where a direct write falls short:** to absorb bursts, replay what was missed, hand off slow work, or feed several consumers a heavy stream.
 - **Merge services that do the same job, but not queue consumers that do different ones** (live display, conflict checks, storage), even at low traffic: kept separate, each reads at its own pace, and one that is slow or crashes doesn't stop the others.
 
@@ -99,7 +100,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 
 ## Before you finish
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
-1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met, leave it out.
+1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met and its job doesn't just move elsewhere, leave it out. After changing a requirement or a decision, recheck every choice whose reason depended on it (a queue kept for two consumers may now have one).
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
 3. **Entry point:** if an arrow in the diagram goes straight from the client to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
 4. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
