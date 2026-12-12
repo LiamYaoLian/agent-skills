@@ -17,11 +17,11 @@
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Fault tolerance** | **No click counted twice**, despite crashes and retries; < 0.1% of redirected clicks go uncounted. |
-| **Correctness** | **Final counts match the raw log exactly**; provisional counts are within 0.1%. |
+| **Durability** | **No redirected click lost**, even when Kafka is down: < 0.1% never reach the raw log. |
+| **Correctness** | **No click counted twice**, despite crashes and retries. **Final counts match the raw log exactly**; provisional counts are within 0.1%. |
 | **Availability** | Redirect **99.95%**, metrics query **99.9%**. |
 
-**Not prioritized:** durability (covered under fault tolerance), audit (the raw log already settles billing disputes), security (standard: signed click tokens, advertisers see only their own ads), fairness (per-advertiser rate limits are enough), low cost (the largest store, the raw log, is only ~55 TB/year in S3).
+**Not prioritized:** audit (the raw log already settles billing disputes), security (standard: signed click tokens, advertisers see only their own ads), fairness (per-advertiser rate limits are enough), low cost (the largest store, the raw log, is only ~55 TB/year in S3).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
@@ -174,25 +174,25 @@ Section 3 settles where dedup happens, the daily recount, how results are writte
 
 </details>
 
-### Fault tolerance (no click lost or counted twice)
-The biggest risk is a click that never reaches S3: the daily recount repairs any other mistake. Decisions 1 and 3 settle duplicate clicks and rewritten minutes.
+### Durability (no redirected click lost)
+The biggest risk is a click that never reaches S3: the daily recount repairs any other mistake.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Kafka is down for more than 2 min**, so retries give up. | **Replay from the central log** once Kafka is back. Page when any click is pending for > 5 min. | Local disk on each Click Service instance: lost with the instance, or needs persistent volumes. Automatic replay: one more pipeline to run for a rare outage. |
 | **The S3 writer crashes or falls behind.** | It **re-reads from its last committed offset**; the recount drops clicks stored twice. **Page when it is > 15 min behind**: Kafka keeps clicks for 7 days, which is the time left to fix it. | Exactly-once files: extra rules to prevent duplicates the recount already removes. |
-| **Flink crashes.** | Dedup state and Kafka offsets **restore from the same checkpoint**, so replayed clicks are deduplicated the same way. | Restart from the latest offset with empty state: skips clicks and forgets which impressions were counted. |
-| **A ClickHouse write fails.** | Retry with backoff; after 5 failures, **restart from the checkpoint**. Page when Flink is > 10 min behind. | Skip the minute: provisional counts stay wrong until the next day. |
-| **Reconciliation fails or runs late.** | The day **stays provisional, so it isn't billed**. Page if it isn't final by 02:00 UTC. | Finalize the stream's counts on time: bills could include a stream bug. |
 
 Assumed: Kafka, replicated across three zones, doesn't lose data. If it did, clicks not yet in S3 (the last ~5 min) would be gone.
 
-### Correctness (final counts match the raw log)
-The biggest risk is the stream and the recount applying different rules, so counts change when a day becomes final. Decision 6 covers timezones.
+### Correctness (no click counted twice, final counts match the raw log)
+The biggest risk is the stream and the recount applying different rules, so counts change when a day becomes final. Decisions 1 and 3 settle duplicate clicks and rewritten minutes; decision 6 covers timezones.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **They keep different clicks** of one impression, so it lands in different minutes. | Both keep the **lowest offset**. | Earliest `received_at`: Flink would have to hold each impression's clicks before counting. |
+| **Flink crashes.** | Dedup state and Kafka offsets **restore from the same checkpoint**, so replayed clicks are deduplicated the same way. | Restart from the latest offset with empty state: skips clicks and forgets which impressions were counted. |
+| **A ClickHouse write fails.** | Retry with backoff; after 5 failures, **restart from the checkpoint**. Page when Flink is > 10 min behind. | Skip the minute: provisional counts stay wrong until the next day. |
+| **Reconciliation fails or runs late.** | The day **stays provisional, so it isn't billed**. Page if it isn't final by 02:00 UTC. | Finalize the stream's counts on time: bills could include a stream bug. |
 | **An impression is clicked on two days**, e.g. 23:59 and 00:01. | The recount of day D **also reads D−1's impression IDs**. | Recount each day alone: the 00:01 click would count again. |
 | **Which minute a click belongs to.** | **The Click Service's clock**, synced by NTP. | The client's timestamp: a wrong or tampered clock moves clicks to other minutes. |
 

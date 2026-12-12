@@ -21,7 +21,7 @@
 | **Correctness** | **No edit silently overwritten**: a commit with a stale `base_version` is rejected, and the user resolves the conflict. **Atomic commits**, so no half-written files; all devices converge. |
 | **Low cost** | Storage (~2 EB) **under half the S3 Standard price**. |
 
-**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), fault tolerance (covered under Correctness), security (standard: TLS, encryption at rest, short-lived signed URLs), audit (no regulatory need), fairness (rate limits at the gateway).
+**Not prioritized:** availability (clients work offline and retry; managed multi-AZ services are enough), security (standard: TLS, encryption at rest, short-lived signed URLs), audit (no regulatory need), fairness (rate limits at the gateway).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.

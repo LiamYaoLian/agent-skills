@@ -21,9 +21,9 @@
 | Requirement | Target |
 |---|---|
 | **Correctness** | **No missed violation**: every two tracked aircraft that are too close are alerted. |
-| **Fault tolerance** | **No silent failure**: if positions or alerts stop updating, screens say so **within 5 s**. One failed server interrupts them for **15 s** at most. |
+| **Availability** | **No silent outage**: one failed server interrupts positions or alerts for **15 s** at most, and if they stop updating, screens say so **within 5 s**. |
 
-**Not prioritized:** availability (covered under fault tolerance), durability (the next report replaces a lost one), audit (alerts are saved, nothing more is required), security (closed network), fairness (only 30 screens, all served alike), low cost (a handful of servers).
+**Not prioritized:** durability (the next report replaces a lost one), audit (alerts are saved, nothing more is required), security (closed network), fairness (only 30 screens, all served alike), low cost (a handful of servers).
 
 ## 3. Key Decisions
 The rest of the doc shows how these work. Folded blocks hold edge cases and routine choices.
@@ -179,7 +179,7 @@ The main risk is **checking positions that are out of date**. Silent aircraft ar
 | **The two aircraft are in zones with different distances.** | Search within the largest limit, then apply **the larger of the two**. | The smaller: misses violations of the larger one. |
 | **A violation is brief.** | **A check every second** is enough: even two aircraft flying head-on at 600 knots each stay within 3 NM of each other for ~18 s. | A check every 10 s: cheaper, but misses the 2 s alert target. |
 
-### Fault tolerance: no silent failure (decisions 2, 3, 4)
+### Availability: no silent outage (decisions 2, 3, 4)
 The main risk is **a screen that looks normal but is out of date**. To catch it, Ingest publishes **a heartbeat for every ground station message**, even an empty one, to each Kafka partition. The Position Updater copies it to Redis, and the Conflict Detector stamps each result with it, **even when it finds no violation**. A stop anywhere therefore makes the data look old, which triggers the warning in FR2 step 4.
 
 | Issue | Resolution | Not chosen, and why |
