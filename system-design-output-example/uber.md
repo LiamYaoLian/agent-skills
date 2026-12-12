@@ -21,12 +21,18 @@
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Correctness** | **No double booking**: a driver has at most **one open offer and one active ride**, a ride at most one driver. **The ride's fare is the quoted fare.** |
-| **Fault tolerance** | **No stuck request**: every request ends **matched or "no driver"** within 2 min, even if servers fail; one failed server or lost notification delays matching by **≤ 10 s**. |
+| **Correctness** | **No double booking**: a driver has at most one open offer and one active ride, a ride at most one driver. **The fare is the quoted fare.** **No stuck request**: every request ends matched or "no driver" within 2 min, even if servers fail; a failed server or lost notification delays matching by ≤ 10 s. |
 
-**Not prioritized:** availability (covered under fault tolerance), durability (rides are in a managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data here), fairness (spreading rides across drivers is out of scope: nearest first), low cost (no unusual spend: the Maps Service is another team's).
+**Not prioritized:** availability (covered under correctness: no stuck request), durability (rides are in a managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data here), fairness (spreading rides across drivers is out of scope: nearest first), low cost (no unusual spend: the Maps Service is another team's).
 
-## 3. Key Decisions
+## 3. Constraints
+Assumed numbers for one country at Uber's size, with expected growth already included.
+
+- **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 10M rides/day: ~115/s average, **~350/s peak**. ~5 fare estimates per ride, ~1.7k/s at peak. ~170k riders waiting for a driver or a pickup at peak. The busiest market has ~5% of drivers.
+- **Data:** ~1 KB per ride, kept 90 days here (~900M rows), then exported to the data warehouse (another team).
+- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms.
+
+## 4. Key Decisions
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
 | 1 | Many requests compete for the same nearby drivers; no driver may get two rides. | **Postgres alone decides who gets which driver**: **partial unique indexes** allow one open offer and one active ride per driver, and an accept is a **conditional `UPDATE`**. Offers go to **one driver at a time**. | A Redis lock per driver: lost on failover, so Postgres must check anyway, two places to keep in sync. Offering several drivers at once: they race, and the losers see "taken". | Every offer and accept writes the Postgres primary; while it fails over (~30 s) nothing is matched. A decline or timeout costs the rider up to 10 s. |
@@ -34,13 +40,6 @@
 | 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**, and **each step is one short transaction**: a worker locks a due ride with **`FOR UPDATE SKIP LOCKED`**, searches Redis, records the offer and commits, all within milliseconds. | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A lease instead of a lock: a stalled worker can still write after it runs out, so every write needs a fencing token. A loop in the request handler: lost on a crash. | A Redis call runs inside the transaction, so it gets a 100 ms timeout; a slow call in a step (e.g. ranking by Maps ETA) would need a lease instead. Workers poll the primary; matching throughput is tied to one database (~10× headroom). |
 | 4 | Offers and status changes must reach the apps, and the rider must see the driver approach. | **Apps use plain HTTP**: drivers **POST their location**, **offers and status changes go out as push notifications** (APNs/FCM), and the **rider app polls the ride** every 4 s until the trip starts. | WebSockets: ~1.5M held connections, and each message routed to the server holding it, for one offer and a few status changes per ride. Returning offers in the location response: up to 4 s late, and a lookup on each of 250k pings/s. | Push delivery isn't guaranteed: **a lost offer costs the rider 10 s**. Riders see changes up to 4 s late. |
 | 5 | The rider must get the fare they were quoted. | **A signed quote token** carries the fare; requests use its fare, never one recomputed or sent by the client. | Storing quotes: a write per estimate and a lookup per request, for nothing the signature doesn't give. Recomputing at request time: surge may have moved. | A quote can't be revoked: a price change applies only after old quotes expire (5 min) |
-
-## 4. Constraints
-Assumed numbers for one country at Uber's size, with expected growth already included.
-
-- **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 10M rides/day: ~115/s average, **~350/s peak**. ~5 fare estimates per ride, ~1.7k/s at peak. ~170k riders waiting for a driver or a pickup at peak. The busiest market has ~5% of drivers.
-- **Data:** ~1 KB per ride, kept 90 days here (~900M rows), then exported to the data warehouse (another team).
-- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms.
 
 ## 5. API
 `location` below means `{lat, lng}`.
@@ -168,7 +167,7 @@ Postgres's role is decisions 1 and 3, Redis decision 2, HTTP with push notificat
 
 </details>
 
-### Correctness: no double booking, fare as quoted (decisions 1, 5)
+### Correctness: no double booking, fare as quoted, no stuck request (decisions 1–5)
 The main risk is **two workers or two taps racing for one driver**. Every check uses **Postgres's clock and unique indexes**, so no race depends on app or server timing.
 
 | Issue | Resolution | Not chosen, and why |
@@ -179,8 +178,7 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **The rider taps twice, or the app retries.** | The **unique `quote_id`** returns the existing ride. A rider can also have **only one ride under way**. | An idempotency key table: the quote already identifies the request. |
 | **The client sends a different fare**, or surge changes after the quote. | The fare comes **only from the signed token**; a bad signature or expired quote gets **400**, and the app re-estimates. | — |
 
-### Fault tolerance: no stuck request (decisions 2, 3, 4)
-The main risk is **a ride left in `matching` with nobody working on it**. Because the row itself is the queue and **each step is one transaction**, a failed step leaves nothing half-written: its transaction rolls back, the lock is released, and the ride is due again at once.
+**Failures: no stuck request.** Here the main risk is **a ride left in `matching` with nobody working on it**. Because the row itself is the queue and **each step is one transaction**, a failed step leaves nothing half-written: its transaction rolls back, the lock is released, and the ride is due again at once.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
