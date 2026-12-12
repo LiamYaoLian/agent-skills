@@ -17,15 +17,16 @@
 | Requirement | Target |
 |---|---|
 | **Consistency vs. availability** | **Assigning drivers and changing ride status (FR2–FR4): CP**: during a partition, requests and accepts fail and apps retry, rather than give a driver two riders. **The rider's view of status, driver locations, fare estimates: AP.** |
-| **Performance** | Fare estimate p95 < 1 s; request, accept, decline p95 < 500 ms. **Nearby-driver search p95 < 300 ms.** **First offer on the driver's phone p95 < 2 s** after the request. **Ride milestones reach both apps p95 < 1 s.** Driver location on the rider's map within 8 s, latest only. |
+| **Performance** | Fare estimate p95 < 1 s; request, accept, decline p95 < 500 ms. **Nearby-driver search p95 < 300 ms.** **First offer on the driver's phone p95 < 2 s** after the request, under normal load (a free driver nearby). **Ride milestones reach both apps p95 < 1 s.** Driver location on the rider's map within 8 s, latest only. |
 
 **Picked**
 | Requirement | Target |
 |---|---|
-| **Correctness** | **No double booking**: at most one open offer and one active ride per driver, one driver per ride. **The fare is the quoted fare.** **No stuck request**: every request ends matched or "no driver" within 2 min; a failed server or lost notification delays matching by ≤ 10 s. |
+| **Correctness** | **No double booking**: at most one open offer and one active ride per driver, one driver per ride. **The fare is the quoted fare.** **No stuck request**: every request ends matched or "no driver" within 2 min; a failed service instance, Redis shard or lost notification delays matching by ≤ 10 s, a Postgres failover by ~30 s. |
 | **Availability** | **99.95%** of requests to the ride request and active-ride APIs succeed (~22 min of failures a month). |
+| **Durability** | **No acknowledged assignment or completed ride is lost** (RPO 0, 99.99% durable). Driver locations need none: they're resent every 4 s. |
 
-**Not prioritized:** durability (managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data), fairness (nearest driver first), low cost (no unusual spend).
+**Not prioritized:** audit (ride history is out of scope), security (auth at the gateway; no payment data), fairness (nearest driver first), low cost (no unusual spend).
 
 ## 3. Constraints
 Assumed numbers for one country at Uber's size, with expected growth already included.
@@ -66,7 +67,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 <summary>Missed offers, cancel, and access rules</summary>
 
 - **Missed offers:** `GET /drivers/me/offer -> {offer // null if none}`, called when the driver app opens.
-- **Cancel:** `POST /rides/{ride_id}/cancel -> 204`, by the rider before `in_progress`; the driver goes back to available.
+- **Cancel:** `POST /rides/{ride_id}/cancel -> 204`, by the rider before `in_progress`; the driver is **notified** and goes back to available.
 - **Access:** the gateway validates the token; **drivers act only on rides offered or assigned to them**, riders only on their own.
 
 </details>
@@ -130,7 +131,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 
 **FR3 Match with a driver** (decisions 1, 2, 3, 4)
 1. A **Matching Worker opens a transaction** and **locks due rides** (`WHERE status = 'matching' AND next_check_at <= now() FOR UPDATE SKIP LOCKED`), so no two workers take the same one.
-2. It **searches a Redis replica** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20`, **skipping** drivers who declined this ride or haven't pinged for 30 s. If none is left, it **sets `next_check_at`** 2 s ahead, **doubling on each empty search up to 10 s**, and commits.
+2. It **searches a Redis replica** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20`, **skipping** drivers who declined this ride or haven't pinged for 30 s. If none is left, it **sets `next_check_at`** 2 s ahead, **doubling on each empty search up to 10 s** but never past the 2 min deadline, and commits.
 3. It **records the offer** to the nearest one (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`) and **commits**; if that driver already has an open offer, the **unique index rejects it** (in a savepoint) and the worker tries the next.
 4. **After the commit**, it **sends the `ride_offer`** to the driver's phone as a **push notification** through **APNs/FCM**.
 5. When the offer expires, a worker **locks the ride again**, adds the driver to `declined_driver_ids` and **offers the next one**; 2 min after the request it **sets `no_driver`** and notifies the rider.
@@ -196,6 +197,9 @@ The main risk is **the Postgres primary failing over**: requests and accepts sto
 
 **Assumed:** every service runs in **three zones**; the Postgres primary has a synchronous standby and Redis shards have replicas in other zones; the API Gateway & LB has several instances. A region outage of a few hours a year fits the budget. If Postgres is fully down, no ride can be requested or matched.
 
+### Durability: no acknowledged ride lost
+The main risk is **losing the primary with commits the standby doesn't have yet**. A commit is acknowledged only once the **synchronous standby** in another zone has it, so a failover loses nothing (RPO 0). **Continuous WAL archiving to S3** with daily snapshots restores to any second, against a bad migration or a mistaken delete. Page when the standby falls out of sync or archiving lags > 5 min.
+
 ### Performance
 Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**; the worker's **100 ms poll** bounds the wait for a first offer. The offer and milestone targets **rest on push delivery**, which we don't run: apps report when each notification arrives, and we page when its p95 passes 1 s.
 
@@ -205,7 +209,7 @@ Each online path is a few in-memory or indexed reads plus at most one Maps call 
 | **Ping requests** | **250k HTTP requests/s** | The Location Service is **stateless**, ~50 instances; kept-alive connections. |
 | **Ping writes** | **~500k Redis commands/s** (two per ping), too many for one node | ~10 shards. Geo sets are **one per market** (`{market_id}` hash tag); the busiest, ~27k pings/s, fits one shard. `driver_location` keys spread by driver. |
 | **Rider polls** | **~50k/s**, ~80k/s in a burst: too many for the primary | **3–4 Postgres read replicas**, one primary-key read each, plus a Redis `GET`. |
-| **Postgres writes** | ~6k/s at peak (~10 per ride, plus worker polls), ~15k/s in a burst | **One primary** is enough; ~2 TB for 90 days. |
+| **Postgres writes** | ~8k/s at peak (~10 per ride, plus empty-search retries), ~15k/s in a burst | **One primary** is enough; ~2 TB for 90 days. |
 | **Hot-area burst** | ~1k ride requests/s from one venue, with few drivers: up to **~120k rides waiting**; a 2 s retry means **~60k searches and Postgres writes/s** | **Empty searches back off** to every 10 s: ~12k/s of each. **Searches go to 2–3 Redis replicas** of the shard; a driver a few ms stale auto-declines. Stateless services **pre-scale** for scheduled events. Not smaller area cells: one venue's searches all read the same cells. |
 | **Dense areas** | A `GEOSEARCH` scans every available driver in the radius: a few thousand downtown | `COUNT 20` stops early: ~1 ms each. |
 
