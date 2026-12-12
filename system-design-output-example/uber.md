@@ -6,16 +6,17 @@
 - **FR3** The system **matches the ride with a nearby, available driver**, or tells the rider **no driver was found within 2 min**.
 - **FR4** The driver **accepts or declines** the offer **within 10 s**, then **navigates** to the pickup and the drop-off, marking arrived, started and completed.
 - **Assumption:** driver apps send their location **every 4 s** while online.
-- **Assumption:** markets (metro areas) are listed in our `markets` table; fares, surge included, come from the **Pricing Service** (another team).
+- **Assumption:** markets (metro areas) are listed in our `markets` table.
+- **Assumption:** **one fixed rate** (base, per km, per minute) for every ride, **hard-coded in the Ride Service**: no surge, and no difference by car type.
 - **Assumption:** the driver app gives turn-by-turn directions with a maps SDK, from the pickup and drop-off coordinates we send.
-- **Out of scope:** payments, computing surge, ratings, shared and scheduled rides, ride history, driver onboarding, cancellation fees, own user/auth.
+- **Out of scope:** payments, surge pricing, car types, ratings, shared and scheduled rides, ride history, driver onboarding, cancellation fees, own user/auth.
 
 ## 2. Non-Functional Requirements
 
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Assigning drivers and changing ride status (FR2–FR4): CP.** During a partition, requests and accepts fail and the app retries; that beats giving one driver two riders. **Ride status shown to the rider: AP**, eventual. **Driver locations: AP**, a few seconds old is fine. **Fare estimates: AP**; a surge a minute old is fine. |
+| **Consistency vs. availability** | **Assigning drivers and changing ride status (FR2–FR4): CP.** During a partition, requests and accepts fail and the app retries; that beats giving one driver two riders. **Ride status shown to the rider: AP**, eventual. **Driver locations: AP**, a few seconds old is fine. **Fare estimates: AP**; they read none of our stored data. |
 | **Performance** | Fare estimate p95 **< 1 s**. Request, accept, decline p95 < 500 ms. First offer **sent** p99 **< 3 s** after the request (push delivery is outside our control). A driver's location is searchable **< 1 s** after it's sent and on the rider's map within **8 s**. |
 
 **Picked**
@@ -30,7 +31,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 
 - **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 10M rides/day: ~115/s average, **~350/s peak**. ~5 fare estimates per ride, ~1.7k/s at peak. ~170k riders waiting for a driver or a pickup at peak. The busiest market has ~5% of drivers.
 - **Data:** ~1 KB per ride, kept 90 days here (~900M rows), then exported to the data warehouse (another team).
-- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms; fares from the **Pricing Service** (another team), p99 100 ms.
+- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms.
 
 ## 4. Key Decisions
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
@@ -39,13 +40,13 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 | 2 | Find nearby available drivers among **250k location pings/s**. | **Driver locations live only in Redis**, with available drivers in a geo set **per market**, all **rebuilt by pings within 4 s**. | Postgres/PostGIS: 250k row updates/s to disk for data that's stale in 4 s. Our own quadtree service: more to build, shard and recover. | While a Redis shard fails over (**~6–8 s**), its markets can't match |
 | 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**, and **each step is one short transaction**: a worker locks a due ride with **`FOR UPDATE SKIP LOCKED`**, searches Redis, records the offer and commits, all within milliseconds. | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A lease instead of a lock: a stalled worker can still write after it runs out, so every write needs a fencing token. A loop in the request handler: lost on a crash. | A Redis call runs inside the transaction, so it gets a 100 ms timeout; a slow call in a step (e.g. ranking by Maps ETA) would need a lease instead. Workers poll the primary; matching throughput is tied to one database (~10× headroom). |
 | 4 | Offers and status changes must reach the apps, and the rider must see the driver approach. | **Apps use plain HTTP**: drivers **POST their location**, **offers and status changes go out as push notifications** (APNs/FCM), and the **rider app polls the ride** every 4 s until the trip starts. | WebSockets: ~1.5M held connections, and each message routed to the server holding it, for one offer and a few status changes per ride. Returning offers in the location response: up to 4 s late, and a lookup on each of 250k pings/s. | Push delivery isn't guaranteed: **a lost offer costs the rider 10 s**. Riders see changes up to 4 s late. |
-| 5 | The rider must get the fare they were quoted. | **A signed quote token** carries the fare; requests use its fare, never one recomputed or sent by the client. | Storing quotes: a write per estimate and a lookup per request, for nothing the signature doesn't give. Recomputing at request time: surge may have moved. | A quote can't be revoked: a price change applies only after old quotes expire (5 min) |
+| 5 | The rider must get the fare they were quoted. | **A signed quote token** carries the fare; requests use its fare, never one recomputed or sent by the client. | Storing quotes: a write per estimate and a lookup per request, for nothing the signature doesn't give. Recomputing at request time: the route's travel time may have changed. | A quote can't be revoked: a new rate applies only after old quotes expire (5 min) |
 
 ## 5. API
 `location` below means `{lat, lng}`.
 
 **Fare estimate (FR1)**
-- `POST /fare-estimates {pickup: location, dropoff: location, vehicle_type // e.g. uberx} -> {fare, currency, quote_token // signed, valid 5 min}`
+- `POST /fare-estimates {pickup: location, dropoff: location} -> {fare, currency, quote_token // signed, valid 5 min}`
 
 **Request a ride and follow it (FR2, FR3)**
 - `POST /rides {quote_token} -> {ride_id, status // matching}`: the **same `quote_token` returns the same ride**, so retries are safe.
@@ -90,7 +91,6 @@ flowchart TB
   RD[("<b>Redis</b><br/>driver locations")]
   PG[("<b>Postgres</b><br/>rides, markets")]
   MS["<b>Maps Service</b><br/>external, routes<br/>and travel times"]
-  PS["<b>Pricing Service</b><br/>external, fares<br/>and surge"]
   PN["<b>APNs / FCM</b><br/>external, push notifications"]
 
   CL <--> GW
@@ -98,7 +98,6 @@ flowchart TB
   GW -->|location pings| LS
   LS --> RD
   RS -->|route for pickup<br/>to destination| MS
-  RS -->|fare for route| PS
   RS <--> PG
   RS <-->|driver locations,<br/>busy drivers| RD
   MW <-->|due rides, offers| PG
@@ -111,7 +110,7 @@ flowchart TB
   classDef client fill:#dcfce7,stroke:#16a34a,color:#222222
   classDef service fill:#dbeafe,stroke:#3b82f6,color:#222222
   classDef store fill:#fef3c7,stroke:#d97706,color:#222222
-  class MS,PS,PN external
+  class MS,PN external
   class CL client
   class GW,RS,LS,MW service
   class RD,PG store
@@ -120,8 +119,8 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 
 ## 8. How Each Functional Requirement Works
 **FR1 Fare estimate** (decision 5)
-1. The **Ride Service gets the route's distance and duration** from the **Maps Service**, then **the fare** for them from the **Pricing Service**.
-2. It **returns the fare with a `quote_token`**, signed with a server key, holding quote_id, rider_id, pickup, dropoff, fare and expiry.
+1. The **Ride Service gets the route's distance and duration** from the **Maps Service**.
+2. It **computes** `base + per_km × km + per_minute × min` from its hard-coded rate and **returns the fare with a `quote_token`**, signed with a server key, holding quote_id, rider_id, pickup, dropoff, fare and expiry.
 
 **FR2 Request a ride** (decisions 3, 5)
 1. The **Ride Service verifies** the token's signature and expiry and **inserts** a `rides` row with status `matching` and `next_check_at = now()`; the insert is the enqueue. A retry hits the unique `quote_id` and **gets the same ride back**.
@@ -177,7 +176,7 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **The accept arrives just as the offer expires.** | Both the accept and the worker's re-offer are **conditional on `offer_expires_at` vs `now()`** in Postgres, so **exactly one wins**. | Comparing app and server clocks: skewed by seconds. |
 | **A driver accepts two rides** (two devices, stale app). | The **unique index on active `driver_id`** rejects the second: **409**. | — |
 | **The rider taps twice, or the app retries.** | The **unique `quote_id`** returns the existing ride. A rider can also have **only one ride under way**. | An idempotency key table: the quote already identifies the request. |
-| **The client sends a different fare**, or surge changes after the quote. | The fare comes **only from the signed token**; a bad signature or expired quote gets **400**, and the app re-estimates. | — |
+| **The client sends a different fare**, or the travel time changes after the quote. | The fare comes **only from the signed token**; a bad signature or expired quote gets **400**, and the app re-estimates. | — |
 
 **Failures: no stuck request.** Here the main risk is **a ride left in `matching` with nobody working on it**. Because the row itself is the queue and **each step is one transaction**, a failed step leaves nothing half-written: its transaction rolls back, the lock is released, and the ride is due again at once.
 
@@ -187,13 +186,13 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **A push notification is lost or late**, or a worker crashes between commit and sending it. | The offer **expires in 10 s** and goes to the next driver; riders see every change in their **next poll** anyway. Page when push errors > 1% for 5 min. | A second channel for offers (WebSocket, SMS): more to run, for a loss the timeout already covers. |
 | **A Redis shard fails over** (**~6–8 s**: a 5 s node timeout, then the replica is promoted). | Its markets **find no drivers** meanwhile; rides stay `matching` and are retried, and rider maps pause. The promoted replica **already has the locations**, a few seconds old, and **the next pings refresh them**. | The default 15 s node timeout: fewer false failovers on network blips, but ~15–20 s misses the 10 s target. |
 | **The Postgres primary fails over** (~30 s). | **Requests and accepts fail** (CP), and apps **retry with the same token**, which is idempotent. Matching resumes where the rows left it; rider polls continue from replicas. | An asynchronous standby: faster failover, but the last offers or accepts could be lost and double-booked. |
-| **The Maps or Pricing Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
+| **The Maps Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
 | **A ride is still `matching` 3 min after its request.** | Only possible if **no worker is running**; page on the first one. | — |
 
 **Assumed:** the Postgres primary has a synchronous standby in another zone, Redis shards have replicas, and the API Gateway & LB runs on several instances. If Postgres is fully down, no ride can be requested or matched.
 
 ### Performance
-Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms) and one Pricing call (100 ms), so **the naive design meets every target**. The worker's **100 ms poll** bounds the wait between a request and its first offer.
+Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**. The worker's **100 ms poll** bounds the wait between a request and its first offer.
 
 ### Scalability
 | Bottleneck | Limit at peak | Resolution |
