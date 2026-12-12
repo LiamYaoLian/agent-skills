@@ -31,7 +31,7 @@
 |---|---|---|---|---|
 | 1 | Many requests compete for the same nearby drivers; no driver may get two rides. | **Postgres alone decides who gets which driver**: **unique indexes** allow one open offer and one active ride per driver, and an accept is a **conditional `UPDATE`**. Offers go to **one driver at a time**. | A Redis lock per driver: lost on failover, so Postgres must check anyway, two places to keep in sync. Offering several drivers at once: they race, and the losers see "taken". | Every offer and accept writes the Postgres primary; while it fails over (~30 s) nothing is matched. A decline or timeout costs the rider up to 10 s. |
 | 2 | Find nearby available drivers among **250k location pings/s**. | **Driver locations live only in Redis**, with available drivers in a geo set **per market**, all **rebuilt by pings within 4 s**. | Postgres/PostGIS: 250k row updates/s to disk for data that's stale in 4 s. Our own quadtree service: more to build, shard and recover. | Lost on a Redis failover, so that market can't match for ~10 s |
-| 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**: workers claim due rides with **`FOR UPDATE SKIP LOCKED`** and a **5 s lease** (`next_check_at`). | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A loop in the request handler: lost on a crash. | Workers poll the primary; matching throughput is tied to one database (~10× headroom) |
+| 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**: workers claim due rides with **`FOR UPDATE SKIP LOCKED`** and a **5 s lease** (`next_check_at`, plus a new `claim_id` that every later write checks). | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A loop in the request handler: lost on a crash. | Workers poll the primary; matching throughput is tied to one database (~10× headroom) |
 | 4 | Offers and status changes must reach the apps, and the rider must see the driver approach. | **Apps use plain HTTP**: drivers **POST their location**, **offers and status changes go out as push notifications** (APNs/FCM), and the **rider app polls the ride** every 4 s until the trip starts. | WebSockets: ~1.5M held connections, and each message routed to the server holding it, for one offer and a few status changes per ride. Returning offers in the location response: up to 4 s late, and a lookup on each of 250k pings/s. | Push delivery isn't guaranteed: **a lost offer costs the rider 10 s**. Riders see changes up to 4 s late. |
 | 5 | The rider must get the fare they were quoted. | **A signed quote token** carries the fare; requests use its fare, never one recomputed or sent by the client. | Storing quotes: a write per estimate and a lookup per request, for nothing the signature doesn't give. Recomputing at request time: surge may have moved. | A quote can't be revoked: a price change applies only after old quotes expire (5 min) |
 
@@ -75,7 +75,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 
 | Store / table | Fields |
 |---|---|
-| Postgres `rides` | ride_id (PK), quote_id (unique), rider_id (unique while matching or active), market_id, pickup, dropoff, fare, status (matching, accepted, arrived, in_progress, completed, cancelled, no_driver), offered_driver_id (**unique while matching**), offer_expires_at, declined_driver_ids, next_check_at (index while matching), driver_id (**unique while active**), created_at |
+| Postgres `rides` | ride_id (PK), quote_id (unique), rider_id (unique while matching or active), market_id, pickup, dropoff, fare, status (matching, accepted, arrived, in_progress, completed, cancelled, no_driver), offered_driver_id (**unique while matching**), offer_expires_at, declined_driver_ids, next_check_at (index while matching), claim_id (new on each claim), driver_id (**unique while active**), created_at |
 | Postgres `markets` | market_id (PK), boundary |
 | Postgres `rate_cards` | market_id + vehicle_type (PK), base_fare, per_km, per_minute, minimum_fare, surge_multiplier |
 | Redis `available_drivers:{market_id}` (geo set) | driver_id, lat, lng; **available drivers only** |
@@ -130,9 +130,9 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 1. The **Location Service** maps each ping to its market and, in one pipelined round trip, **`SET`s `driver_location`** with a 30 s expiry and **`GEOADD`s** the driver to `available_drivers` if `available`, else **`ZREM`s** it.
 
 **FR3 Match with a driver** (decisions 1, 2, 3, 4)
-1. A **Matching Worker claims due rides** (`WHERE status = 'matching' AND next_check_at <= now() FOR UPDATE SKIP LOCKED`), **moving `next_check_at` 5 s out** as a lease.
+1. A **Matching Worker claims due rides** (`WHERE status = 'matching' AND next_check_at <= now() FOR UPDATE SKIP LOCKED`), **moving `next_check_at` 5 s out** as a lease and **setting a new `claim_id`**.
 2. It **searches Redis** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20` and **skips** drivers who declined this ride or whose `driver_location` has expired (no ping for 30 s).
-3. It **records the offer** to the nearest one in the ride row (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`); if that driver already has an open offer, the **unique index rejects it** and the worker tries the next.
+3. It **records the offer** to the nearest one in the ride row (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`), **only if `claim_id` is still its own**, so a worker whose lease ran out writes nothing; if that driver already has an open offer, the **unique index rejects it** and the worker tries the next.
 4. It **sends the `ride_offer`** to the driver's phone as a **push notification** through **APNs/FCM**.
 5. When the offer expires, a worker **claims the ride again**, adds the driver to `declined_driver_ids` and **offers the next one**; 2 min after the request it **sets `no_driver`** and notifies the rider.
 
@@ -180,11 +180,11 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **The client sends a different fare**, or surge changes after the quote. | The fare comes **only from the signed token**; a bad signature or expired quote gets **400**, and the app re-estimates. | — |
 
 ### Fault tolerance: no stuck request (decisions 2, 3, 4)
-The main risk is **a ride left in `matching` with nobody working on it**. Because the row itself is the queue, a crash never loses the work: the lease runs out and another worker picks it up. Each step is a **conditional update** on the ride's state, so running one twice is harmless.
+The main risk is **a ride left in `matching` with nobody working on it**. Because the row itself is the queue, a crash never loses the work: the lease runs out and another worker picks it up. Each write after a claim is **conditional on its `claim_id`**, so a worker that lost its lease can't overwrite a newer one.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
-| **A Matching Worker crashes** mid-step. | Its **lease expires within 5 s** and another worker claims the ride. Page when the **oldest due ride waits > 5 s for 1 min**. | Holding the row lock for the whole step: an accept would wait on it. |
+| **A Matching Worker crashes or stalls** mid-step. | Its **lease expires within 5 s** and another worker claims the ride with a new `claim_id`; a stalled worker's late writes **match 0 rows**. Page when the **oldest due ride waits > 5 s for 1 min**. | Holding the row lock for the whole step: an accept would wait on it. |
 | **A push notification is lost or late.** | The offer **expires in 10 s** and goes to the next driver; riders see every change in their **next poll** anyway. Page when push errors > 1% for 5 min. | A second channel for offers (WebSocket, SMS): more to run, for a loss the timeout already covers. |
 | **A Redis shard fails over** (~10 s). | Its markets **find no drivers** for ~10 s; rides stay `matching` and are retried. **Pings refill it within 4 s.** Rider maps pause meanwhile. | Persisting locations: 250k disk writes/s for data replaced every 4 s. |
 | **The Postgres primary fails over** (~30 s). | **Requests and accepts fail** (CP), and apps **retry with the same token**, which is idempotent. Matching resumes where the rows left it; rider polls continue from replicas. | An asynchronous standby: faster failover, but the last offers or accepts could be lost and double-booked. |
