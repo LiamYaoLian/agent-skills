@@ -201,7 +201,7 @@ The main risk is **the Postgres primary failing over**: requests and accepts sto
 The main risk is **losing the primary with commits the standby doesn't have yet**. A commit is acknowledged only once the **synchronous standby** in another zone has it, so a failover loses nothing (RPO 0). **Continuous WAL archiving to S3** with daily snapshots restores to any second, against a bad migration or a mistaken delete. Page when the standby falls out of sync or archiving lags > 5 min.
 
 ### Performance
-Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**; the worker's **100 ms poll** bounds the wait for a first offer. The offer and milestone targets **rest on push delivery**, which we don't run: apps report when each notification arrives, and we page when its p95 passes 1 s.
+Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**; the worker's **100 ms poll** bounds the wait for a first offer. Polling that often is cheap: each poll reads only due rides through a **partial index on `next_check_at`**, so ~30 workers cost a few hundred small queries/s, however many rides wait. A queue would save at most those 100 ms, at the cost decision 3 names; if it's ever needed, **`LISTEN/NOTIFY`** on insert wakes a worker at once. The offer and milestone targets **rest on push delivery**, which we don't run: apps report when each notification arrives, and we page when its p95 passes 1 s.
 
 ### Scalability
 | Bottleneck | Limit at peak | Resolution |
