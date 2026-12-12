@@ -9,8 +9,10 @@ Write the doc with exactly these sections, in this order. Go straight from the t
 
 **Choose the simplest design that meets the requirements.** Start from the naive design, and add a service, store, copy or mechanism only if a requirement or a section 4 number fails without it.
 - **Don't invent the need for it.** If the user gives no scale, assume the smallest scope that is realistic for that system: one facility for air traffic control, not the whole country (but all users for Dropbox). Likewise, don't set targets stricter than the system needs.
+- **Don't import a choice from a familiar design.** A well-known product's architecture or an example doc's choice belongs here only if this system's own numbers call for it too.
+- **Server-to-client updates: start from the client polling,** or from mobile push notifications (APNs/FCM) for rare messages to a phone. Hold a connection open (WebSocket, SSE) only if a number rules both out: polling often enough for the latency target would mean more requests than the servers can take, or mostly empty answers, or push can't meet the deadline. One offer and a few status changes per ride don't need one. Decide each direction and kind of message on its own need: a client that uploads often doesn't need a held connection for the rare messages coming down.
 - **Larger scope is a footnote:** say what it would add (more regions, a second full copy) in a line or two at the end of Scalability, and don't design it.
-- **Count mechanisms, not just boxes.** Before removing a store or service, count what its job would add elsewhere (reloading after a restart, catching up, keeping copies in sync). Keep whichever version leaves less to build and explain.
+- **Count mechanisms, not just boxes.** Before removing a store or service, count what its job would add elsewhere (reloading after a restart, catching up, keeping copies in sync). Count what a choice brings when you add it, too: a held connection brings a service to hold it, routing each message to the server holding it, and catching up after a reconnect. Keep whichever version leaves less to build and explain.
 - **Use a queue where a direct write falls short:** to absorb bursts, replay what was missed, hand off slow work, or feed several consumers a heavy stream.
 - **Merge services that do the same job, but not queue consumers that do different ones** (live display, conflict checks, storage), even at low traffic: kept separate, each reads at its own pace, and one that is slow or crashes doesn't stop the others.
 
@@ -48,8 +50,9 @@ End with: **Not prioritized:** every candidate you didn't pick, each with a few 
 
 ## 3. Key Decisions
 The 4–6 decisions that make or break this design, hardest first, so that someone who reads only this section can review the design or present it. One table: `# | Hard problem | Decision | Rejected, and why | Cost we accept`, each cell a short phrase, with the decision's keywords in bold. Argue for a key decision only here (plus a comparison table in section 9 if one needs it): give each rejected option its reason here, with the number that rules it out if there is one.
+- **Reject the strongest version of the simpler option,** not a weak variant, and compare its number with traffic the design already carries. "Drivers polling for offers: 500k requests/s" doesn't rule out plain HTTP when push notifications can carry the offers.
 - Start from the problem, not the technology ("Two devices edit the same file, maybe offline", not "Concurrency control").
-- **Key or routine?** Imagine swapping the choice. If the schema, API or a main flow would have to change, it's key (sharding by user, pushing a nudge and pulling the data). If the rest of the design stays the same, it's routine (Redis or another pub/sub for the nudge, SSE or WebSockets) and goes in section 9's tech choices. There is no middle group, and no choice appears in both.
+- **Key or routine?** Imagine swapping the choice. If the schema, API or a main flow would have to change, it's key (sharding by user, pushing a nudge and pulling the data). If the rest of the design stays the same, it's routine (Redis or another pub/sub for the nudge, SSE or WebSockets once a held connection is needed) and goes in section 9's tech choices. Whether to hold a connection at all, rather than poll or send push notifications, is key: the API and flows change. There is no middle group, and no choice appears in both.
 - Every decision has a cost; if you can't name one, it isn't a key decision.
 
 Later sections point back by number ("decision 3") on the flows and deep dives that carry a decision out, and explain how it works instead of arguing for it again.
@@ -104,7 +107,7 @@ First a **Component tech choices** subsection with the routine choices only, fol
 
 ## Before you finish
 Reread the doc as a reviewer and fix what breaks the rules above. In particular:
-1. **Simplicity:** try removing or merging each service, queue, store, copy and mechanism. If the requirements are still met and its job doesn't just move elsewhere, leave it out. After changing a requirement or a decision, recheck every choice whose reason depended on it (a queue kept for two consumers may now have one).
+1. **Simplicity:** try removing or merging each service, queue, store, copy, held connection and mechanism, and check that each key decision's choice beat the naive option on this system's numbers, not on a familiar answer. If the requirements are still met and its job doesn't just move elsewhere, leave it out. After changing a requirement or a decision, recheck every choice whose reason depended on it (a queue kept for two consumers may now have one).
 2. **Focus:** read only section 3, the bold text and the unfolded steps. They should be enough to explain the design and defend its tradeoffs.
 3. **Entry point:** if an arrow in the diagram goes straight from the client to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
 4. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size.
