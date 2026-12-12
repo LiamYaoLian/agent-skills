@@ -131,7 +131,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 
 **FR3 Match with a driver** (decisions 1, 2, 3, 4)
 1. A **Matching Worker opens a transaction** and **locks due rides** (`WHERE status = 'matching' AND next_check_at <= now() FOR UPDATE SKIP LOCKED`), so no two workers take the same one.
-2. It **searches Redis** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20` and **skips** drivers who declined this ride or whose `driver_location` has expired (no ping for 30 s).
+2. It **searches Redis** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20` and **skips** drivers who declined this ride or whose `driver_location` has expired (no ping for 30 s). If no candidate is left, it **sets `next_check_at = now() + 2 s`** and commits, so the ride isn't searched again on every poll.
 3. It **records the offer** to the nearest one in the ride row (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`) and **commits**; if that driver already has an open offer, the **unique index rejects it** (inside a savepoint, so the transaction goes on) and the worker tries the next.
 4. **After the commit**, it **sends the `ride_offer`** to the driver's phone as a **push notification** through **APNs/FCM**.
 5. When the offer expires, a worker **locks the ride again**, adds the driver to `declined_driver_ids` and **offers the next one**; 2 min after the request it **sets `no_driver`** and notifies the rider.
