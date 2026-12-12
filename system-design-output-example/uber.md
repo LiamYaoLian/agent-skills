@@ -136,7 +136,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 5. When the offer expires, a worker **locks the ride again**, adds the driver to `declined_driver_ids` and **offers the next one**; 2 min after the request it **sets `no_driver`** and notifies the rider.
 
 **FR4 Accept, decline, drive** (decisions 1, 4)
-1. On accept, the **Ride Service runs** `UPDATE rides SET driver_id = $d, status = 'accepted' WHERE ride_id = $r AND status = 'matching' AND offered_driver_id = $d AND offer_expires_at > now()`; **0 rows means 409**, and the unique index on active `driver_id` blocks a second ride.
+1. On accept, the **Ride Service runs** `UPDATE rides SET driver_id = $d, status = 'accepted' WHERE ride_id = $r AND status = 'matching' AND offered_driver_id = $d AND offer_expires_at > now()`; **0 rows means 409**. If the unique index on active `driver_id` blocks it (the driver already has a ride), it also **clears the offer as on a decline**, so the next driver gets it at once.
 2. It **removes the driver from `available_drivers`**, **notifies the rider**, and returns pickup and drop-off for the app's navigation. The driver app then **pings `available: false`**.
 3. The **rider app polls `GET /rides/{ride_id}`**, which the **Ride Service reads** from a **Postgres replica** plus the driver's `driver_location` in Redis.
 4. On decline, the **Ride Service clears the offer**, adds the driver to `declined_driver_ids` and **sets `next_check_at = now()`**, so a worker offers the next driver at once.
