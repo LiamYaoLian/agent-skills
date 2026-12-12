@@ -41,7 +41,7 @@ Scalability is always covered too, but its numbers go in section 4 and its analy
 
 Then pick only the 1–3 others that matter most for this system, most important first; the deep dive follows the same order. Give every requirement, required or picked, a target number where possible (e.g. 99.9% available). Write each picked requirement's target as a short phrase a newcomer can still follow ("No committed version lost: 11 nines for files, RPO 0 for metadata"), not sentences about mechanisms: those go in its deep dive. Bold its keywords ("**No committed version lost**"). Set targets on the component that must meet them: a dependency that fails open can have a looser one.
 Candidates: availability, correctness, durability, audit, security, fairness, low cost. The ones that overlap:
-- **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive.
+- **Availability**: an uptime/success-rate target ("can users use it?"). Redundancy and failover go in its deep dive. Default to **99.95%** (~22 min a month): it allows one incident a person fixes and a single region. Choose **99.99%** (~4 min a month) only for a core path users can't come back to later (paying, booking a ride), and only if the design meets what it takes: every failure recovers with no person involved, deploys and schema changes cause no downtime, every dependency on the path is at least as available, and a second region covers a region outage.
 - **Correctness**: results are right, with or without failures (concurrency, business rules, ACID/transactional invariants, no double-apply after a retry). Not the same as CAP C. Pick it over availability when a wrong result is worse than downtime.
 - **Durability**: acknowledged data is never lost.
 
