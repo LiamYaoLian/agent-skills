@@ -76,6 +76,7 @@ One line per endpoint, mapped to its FR, as `METHOD /path?params -> response`: g
 One table with a row per entity we store (not tokens in a URL or in-memory state), named with its store (e.g. Postgres `ads`, Kafka `clicks`): its fields, with types where not obvious, and keys marked inline (`ad_id (PK), advertiser_id (index), …`, likewise partition/shard and sort keys), so no separate key column. Add a storage setting (format, partitioning, TTL) only when a design decision depends on it (e.g. Parquet, because reconciliation scans columns); leave out partition counts, replication factors and the like.
 - **The same fields in two stores share a row** (Kafka `clicks`, saved to S3 `raw_clicks/`). A copy with a different key or structure gets its own.
 - **No row for data that stays with another team, or for static config.**
+- **Name a conditional key for what it is:** "partial unique index on `driver_id` (status accepted, arrived or in_progress)", not "unique while active", which reads like a plain unique key that would let a driver have only one ride ever.
 - **Start from the plainest layout,** flat rows and one key per item, and nest or pack fields only for a reason you can name (a map tile's counts are always read and replaced together).
 
 ## 7. High-Level Architecture
