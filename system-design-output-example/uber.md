@@ -23,22 +23,23 @@
 | Requirement | Target |
 |---|---|
 | **Correctness** | **No double booking**: a driver has at most one open offer and one active ride, a ride at most one driver. **The fare is the quoted fare.** **No stuck request**: every request ends matched or "no driver" within 2 min, even if servers fail; a failed server or lost notification delays matching by ≤ 10 s. |
+| **Availability** | **99.99%** of requests to the ride request and active-ride APIs succeed (~4 min of failures a month). |
 
-**Not prioritized:** availability (covered under correctness: no stuck request), durability (rides are in a managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data here), fairness (spreading rides across drivers is out of scope: nearest first), low cost (no unusual spend: the Maps Service is another team's).
+**Not prioritized:** durability (rides are in a managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data here), fairness (spreading rides across drivers is out of scope: nearest first), low cost (no unusual spend: the Maps Service is another team's).
 
 ## 3. Constraints
 Assumed numbers for one country at Uber's size, with expected growth already included.
 
-- **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 10M rides/day: ~115/s average, **~350/s peak**. ~5 fare estimates per ride, ~1.7k/s at peak. ~170k riders waiting for a driver or a pickup at peak. The busiest market has ~5% of drivers.
-- **Data:** ~1 KB per ride, kept 90 days here (~900M rows), then exported to the data warehouse (another team).
-- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms.
+- **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 20M rides/day: ~230/s average, **~460/s peak**. ~5 fare estimates per ride, ~2.3k/s at peak. At peak, ~600k rides are under way and ~200k riders wait for a driver or a pickup. The busiest market has ~11% of all this: ~50 ride requests/s, ~27k pings/s, ~65k rides under way.
+- **Data:** ~1 KB per ride, kept 90 days here (~1.8B rows), then exported to the data warehouse (another team).
+- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms, 99.99% available.
 
 ## 4. Key Decisions
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
 |---|---|---|---|---|
 | 1 | Many requests compete for the same nearby drivers; no driver may get two rides. | **Postgres alone decides who gets which driver**: **partial unique indexes** allow one open offer and one active ride per driver, and an accept is a **conditional `UPDATE`**. Offers go to **one driver at a time**. | A Redis lock per driver: lost on failover, so Postgres must check anyway, two places to keep in sync. Offering several drivers at once: they race, and the losers see "taken". | Every offer and accept writes the Postgres primary; while it fails over (~30 s) nothing is matched. A decline or timeout costs the rider up to 10 s. |
 | 2 | Find nearby available drivers among **250k location pings/s**. | **Driver locations live only in Redis**, with available drivers in a geo set **per market**, all **rebuilt by pings within 4 s**. | Postgres/PostGIS: 250k row updates/s to disk for data that's stale in 4 s. Our own quadtree service: more to build, shard and recover. | While a Redis shard fails over (**~6–8 s**), its markets can't match |
-| 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**, and **each step is one short transaction**: a worker locks a due ride with **`FOR UPDATE SKIP LOCKED`**, searches Redis, records the offer and commits, all within milliseconds. | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A lease instead of a lock: a stalled worker can still write after it runs out, so every write needs a fencing token. A loop in the request handler: lost on a crash. | A Redis call runs inside the transaction, so it gets a 100 ms timeout; a slow call in a step (e.g. ranking by Maps ETA) would need a lease instead. Workers poll the primary; matching throughput is tied to one database (~10× headroom). |
+| 3 | Matching takes up to 2 min of offers and timeouts, and must survive crashes. | **The `rides` row is the matching queue**, and **each step is one short transaction**: a worker locks a due ride with **`FOR UPDATE SKIP LOCKED`**, searches Redis, records the offer and commits, all within milliseconds. | SQS or Kafka: a second write after the insert that can be lost in between, so it needs an outbox or a sweeper. A lease instead of a lock: a stalled worker can still write after it runs out, so every write needs a fencing token. A loop in the request handler: lost on a crash. | A Redis call runs inside the transaction, so it gets a 100 ms timeout; a slow call in a step (e.g. ranking by Maps ETA) would need a lease instead. Workers poll the primary; matching throughput is tied to one database (~5× headroom). |
 | 4 | Offers and status changes must reach the apps, and the rider must see the driver approach. | **Apps use plain HTTP**: drivers **POST their location**, **offers and status changes go out as push notifications** (APNs/FCM), and the **rider app polls the ride** every 4 s until the trip starts. | WebSockets: ~1.5M held connections, and each message routed to the server holding it, for one offer and a few status changes per ride. Returning offers in the location response: up to 4 s late, and a lookup on each of 250k pings/s. | Push delivery isn't guaranteed: **a lost offer costs the rider 10 s**, and a lost status change waits for the next 4 s poll. |
 | 5 | The rider must get the fare they were quoted. | **A signed quote token** carries the fare; requests use its fare, never one recomputed or sent by the client. | Storing quotes: a write per estimate and a lookup per request, for nothing the signature doesn't give. Recomputing at request time: the route's travel time may have changed. | A quote can't be revoked: a new rate applies only after old quotes expire (5 min) |
 
@@ -183,12 +184,19 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 |---|---|---|
 | **A Matching Worker crashes or stalls** mid-step. | Its **transaction rolls back**: at once on a crash, after a **1 s transaction timeout** on a stall, so a stalled worker can't commit late. Another worker takes the ride. Page when the **oldest due ride waits > 5 s for 1 min**. | — (decision 3) |
 | **A push notification is lost or late**, or a worker crashes between commit and sending it. | The offer **expires in 10 s** and goes to the next driver; riders see every change in their **next poll** anyway. Page when push errors > 1% for 5 min. | A second channel for offers (WebSocket, SMS): more to run, for a loss the timeout already covers. |
-| **A Redis shard fails over** (**~6–8 s**: a 5 s node timeout, then the replica is promoted). | Its markets **find no drivers** meanwhile; rides stay `matching` and are retried, and rider maps pause. The promoted replica **already has the locations**, a few seconds old, and **the next pings refresh them**. | The default 15 s node timeout: fewer false failovers on network blips, but ~15–20 s misses the 10 s target. |
-| **The Postgres primary fails over** (~30 s). | **Requests and accepts fail** (CP), and apps **retry with the same token**, which is idempotent. Matching resumes where the rows left it; rider polls continue from replicas. | An asynchronous standby: faster failover, but the last offers or accepts could be lost and double-booked. |
-| **The Maps Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
 | **A ride is still `matching` 3 min after its request.** | Only possible if **no worker is running**; page on the first one. | — |
 
-**Assumed:** the Postgres primary has a synchronous standby in another zone, Redis shards have replicas, and the API Gateway & LB runs on several instances. If Postgres is fully down, no ride can be requested or matched.
+### Availability: 99.99%
+The main risk is **the Postgres primary failing over**: requests and accepts stop everywhere for ~30 s, so the budget (~4 min a month) allows about eight. Every other failure stops only part of the system. Page when **more than 0.01% of requests fail over 5 min**.
+
+| Issue | Resolution | Not chosen, and why |
+|---|---|---|
+| **The Postgres primary fails over** (~30 s). | **Requests and accepts fail** (CP), and apps **retry with the same token**, which is idempotent. Matching resumes where the rows left it; rider polls continue from replicas. | An asynchronous standby: faster failover, but the last offers or accepts could be lost and double-booked. |
+| **A Redis shard fails over** (**~6–8 s**: a 5 s node timeout, then the replica is promoted). | Its markets **find no drivers** meanwhile; rides stay `matching` and are retried, and rider maps pause. The promoted replica **already has the locations**, a few seconds old, and **the next pings refresh them**. | The default 15 s node timeout: fewer false failovers on network blips, but ~15–20 s misses the 10 s target. |
+| **The Maps Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
+| **A zone goes down.** | Every service runs in **three zones**; the Postgres standby and Redis replicas sit in other zones and take over as above. | — |
+
+**Assumed:** the Postgres primary has a synchronous standby in another zone, Redis shards have replicas, and the API Gateway & LB runs on several instances. The cloud region stays up; if it doesn’t, or Postgres is fully down, no ride can be requested or matched.
 
 ### Performance
 Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**. The worker's **100 ms poll** bounds the wait between a request and its first offer. The 2 s offer and 1 s milestone targets **rest on push delivery**, which we don't run: apps report when each notification arrives, and we page when its p95 passes 1 s.
@@ -197,11 +205,11 @@ Each online path is a few in-memory or indexed reads plus at most one Maps call 
 | Bottleneck | Limit at peak | Resolution |
 |---|---|---|
 | **Ping requests** | **250k HTTP requests/s** through the gateway | The Location Service is **stateless**; ~50 instances. Apps **reuse one connection**, so pings cost no handshakes. |
-| **Ping writes** | **~500k Redis commands/s** (two per ping), too many for one node | ~10 shards. Geo sets are **one per market** (`{market_id}` hash tag); the busiest, ~12.5k pings/s, fits one shard, and one that outgrows it **splits into areas**. `driver_location` keys spread by driver. |
-| **Rider polls** | **~40k/s** (170k riders, every 4 s), too many reads for the primary | **2–3 Postgres read replicas**, one primary-key read each, plus a Redis `GET`. |
-| **Postgres writes** | ~5k/s at peak (about 10 writes per ride, plus worker polls) | **One primary** is enough; 900M rows (~1 TB) for 90 days. |
-| **Dense areas** | A `GEOSEARCH` scans every driver within the radius: a few thousand downtown | `COUNT 20` stops early; ~1 ms each at 350 searches/s. |
+| **Ping writes** | **~500k Redis commands/s** (two per ping), too many for one node | ~10 shards. Geo sets are **one per market** (`{market_id}` hash tag); the busiest, ~27k pings/s, fits one shard, and one that outgrows it **splits into areas**. `driver_location` keys spread by driver. |
+| **Rider polls** | **~50k/s** (200k riders, every 4 s), too many reads for the primary | **2–3 Postgres read replicas**, one primary-key read each, plus a Redis `GET`. |
+| **Postgres writes** | ~6k/s at peak (about 10 writes per ride, plus worker polls) | **One primary** is enough; 1.8B rows (~2 TB) for 90 days. |
+| **Dense areas** | A `GEOSEARCH` scans every driver within the radius: a few thousand downtown | `COUNT 20` stops early; ~1 ms each at ~460 searches/s. |
 
-The Ride Service and Matching Workers scale out; push notifications are ~3k/s, well within APNs/FCM. All driver locations take ~200 MB of memory.
+The Ride Service and Matching Workers scale out; push notifications are ~5k/s, well within APNs/FCM. All driver locations take ~200 MB of memory.
 
-**If requirements grow:** more countries run **one copy of the system per region**, since markets never share drivers. Past ~10× rides in one region, **shard Postgres by `market_id`**: every query and unique index already stays within one market.
+**If requirements grow:** more countries run **one copy of the system per region**, since markets never share drivers. Past ~5× rides in one region, **shard Postgres by `market_id`**: every query and unique index already stays within one market.
