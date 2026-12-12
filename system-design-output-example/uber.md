@@ -23,7 +23,7 @@
 | Requirement | Target |
 |---|---|
 | **Correctness** | **No double booking**: at most one open offer and one active ride per driver, one driver per ride. **The fare is the quoted fare.** **No stuck request**: every request ends matched or "no driver" within 2 min; a failed server or lost notification delays matching by ≤ 10 s. |
-| **Availability** | **99.99%** of requests to the ride request and active-ride APIs succeed (~4 min of failures a month). |
+| **Availability** | **99.95%** of requests to the ride request and active-ride APIs succeed (~22 min of failures a month). |
 
 **Not prioritized:** durability (managed Postgres; locations are resent every 4 s), audit (ride history is out of scope), security (auth at the gateway; no payment data), fairness (nearest driver first), low cost (no unusual spend).
 
@@ -185,8 +185,8 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **A Matching Worker crashes or stalls** mid-step. | Its **transaction rolls back**: at once on a crash, after a **1 s transaction timeout** on a stall, so it can't commit late. Another worker takes the ride. Page when the **oldest due ride waits > 5 s for 1 min**, and on any ride still `matching` 3 min after its request. | — (decision 3) |
 | **A push notification is lost or late**, or a worker crashes before sending it. | The offer **expires in 10 s** and goes to the next driver; riders see every change in their **next poll**. Page when push errors > 1% for 5 min. | A second channel for offers: more to run, for a loss the timeout already covers. |
 
-### Availability: 99.99%
-The main risk is **the Postgres primary failing over**: requests and accepts stop everywhere for ~30 s, so the budget (~4 min a month) allows about eight. Every other failure stops only part of the system. Page when **more than 0.01% of requests fail over 5 min**.
+### Availability: 99.95%
+The main risk is **the Postgres primary failing over**: requests and accepts stop everywhere for ~30 s, so the budget (~22 min a month) leaves room for a few failovers and one incident a person has to fix. Every other failure stops only part of the system. Page when **more than 0.05% of requests fail over 5 min**.
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
@@ -194,7 +194,7 @@ The main risk is **the Postgres primary failing over**: requests and accepts sto
 | **A Redis shard fails over** (**~6–8 s**: a 5 s node timeout, then a replica is promoted). | Its markets **find no drivers** meanwhile; rides stay `matching` and are retried. The promoted replica **already has the locations**, and the next pings refresh them. | The default 15 s node timeout: ~15–20 s misses the 10 s target. |
 | **The Maps Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Straight-line estimates: a fare we'd honor could be far off. |
 
-**Assumed:** every service runs in **three zones**; the Postgres primary has a synchronous standby and Redis shards have replicas in other zones; the API Gateway & LB has several instances; the cloud region stays up. If Postgres is fully down, no ride can be requested or matched.
+**Assumed:** every service runs in **three zones**; the Postgres primary has a synchronous standby and Redis shards have replicas in other zones; the API Gateway & LB has several instances. A region outage of a few hours a year fits the budget. If Postgres is fully down, no ride can be requested or matched.
 
 ### Performance
 Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**; the worker's **100 ms poll** bounds the wait for a first offer. The offer and milestone targets **rest on push delivery**, which we don't run: apps report when each notification arrives, and we page when its p95 passes 1 s.
@@ -211,4 +211,4 @@ Each online path is a few in-memory or indexed reads plus at most one Maps call 
 
 The Ride Service and Matching Workers scale out; push is ~5k/s; all driver locations take ~200 MB.
 
-**If requirements grow:** run **one copy per region**, since markets never share drivers; past ~5× rides in one region, **shard Postgres by `market_id`**, which every query and unique index already includes.
+**If requirements grow:** run **one copy per region**, since markets never share drivers; past ~5× rides in one region, **shard Postgres by `market_id`**, which every query and unique index already includes. **99.99%** would need a second region: one regional incident a year would use its whole budget (~53 min).
