@@ -6,7 +6,7 @@
 - **FR3** The system **matches the ride with a nearby, available driver**, or tells the rider **no driver was found within 2 min**.
 - **FR4** The driver **accepts or declines** the offer **within 10 s**, then **navigates** to the pickup and the drop-off, marking arrived, started and completed.
 - **Assumption:** driver apps send their location **every 4 s** while online.
-- **Assumption:** markets (metro areas) and their rate cards, surge multiplier included, are set by the Pricing team in our `markets` and `rate_cards` tables.
+- **Assumption:** markets (metro areas) are listed in our `markets` table; fares, surge included, come from the **Pricing Service** (another team).
 - **Assumption:** the driver app gives turn-by-turn directions with a maps SDK, from the pickup and drop-off coordinates we send.
 - **Out of scope:** payments, computing surge, ratings, shared and scheduled rides, ride history, driver onboarding, cancellation fees, own user/auth.
 
@@ -15,7 +15,7 @@
 **Always required**
 | Requirement | Target |
 |---|---|
-| **Consistency vs. availability** | **Assigning drivers and changing ride status (FR2–FR4): CP.** During a partition, requests and accepts fail and the app retries; that beats giving one driver two riders. **Ride status shown to the rider: AP**, eventual. **Driver locations: AP**, a few seconds old is fine. **Fare estimates: AP**; a rate card a minute old is fine. |
+| **Consistency vs. availability** | **Assigning drivers and changing ride status (FR2–FR4): CP.** During a partition, requests and accepts fail and the app retries; that beats giving one driver two riders. **Ride status shown to the rider: AP**, eventual. **Driver locations: AP**, a few seconds old is fine. **Fare estimates: AP**; a surge a minute old is fine. |
 | **Performance** | Fare estimate p95 **< 1 s**. Request, accept, decline p95 < 500 ms. First offer **sent** p99 **< 3 s** after the request (push delivery is outside our control). A driver's location is searchable **< 1 s** after it's sent and on the rider's map within **8 s**. |
 
 **Picked**
@@ -30,7 +30,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 
 - **Traffic:** **1M drivers online** at peak, a ping every 4 s, so **250k pings/s**. 10M rides/day: ~115/s average, **~350/s peak**. ~5 fare estimates per ride, ~1.7k/s at peak. ~170k riders waiting for a driver or a pickup at peak. The busiest market has ~5% of drivers.
 - **Data:** ~1 KB per ride, kept 90 days here (~900M rows), then exported to the data warehouse (another team).
-- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms.
+- **Fixed limits:** routes and travel times come from the **Maps Service** (another team), p99 300 ms; fares from the **Pricing Service** (another team), p99 100 ms.
 
 ## 4. Key Decisions
 | # | Hard problem | Decision | Rejected, and why | Cost we accept |
@@ -76,7 +76,6 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 |---|---|
 | Postgres `rides` | ride_id (PK), quote_id (unique), rider_id (unique while matching or active), market_id, pickup, dropoff, fare, status (matching, accepted, arrived, in_progress, completed, cancelled, no_driver), offered_driver_id (**unique while matching**), offer_expires_at, declined_driver_ids, next_check_at (index while matching), driver_id (**unique while active**), created_at |
 | Postgres `markets` | market_id (PK), boundary |
-| Postgres `rate_cards` | market_id + vehicle_type (PK), base_fare, per_km, per_minute, minimum_fare, surge_multiplier |
 | Redis `available_drivers:{market_id}` (geo set) | driver_id, lat, lng; **available drivers only** |
 | Redis `driver_location:{driver_id}` (string, **expires 30 s** after the last ping) | lat, lng, market_id |
 
@@ -89,8 +88,9 @@ flowchart TB
   LS["<b>Location Service</b><br/>records driver locations"]
   MW["<b>Matching Worker</b><br/>finds and offers drivers"]
   RD[("<b>Redis</b><br/>driver locations")]
-  PG[("<b>Postgres</b><br/>rides, markets,<br/>rate cards")]
+  PG[("<b>Postgres</b><br/>rides, markets")]
   MS["<b>Maps Service</b><br/>external, routes<br/>and travel times"]
+  PS["<b>Pricing Service</b><br/>external, fares<br/>and surge"]
   PN["<b>APNs / FCM</b><br/>external, push notifications"]
 
   CL <--> GW
@@ -98,6 +98,7 @@ flowchart TB
   GW -->|location pings| LS
   LS --> RD
   RS -->|route for pickup<br/>to destination| MS
+  RS -->|fare for route| PS
   RS <--> PG
   RS <-->|driver locations,<br/>busy drivers| RD
   MW <-->|due rides, offers| PG
@@ -110,7 +111,7 @@ flowchart TB
   classDef client fill:#dcfce7,stroke:#16a34a,color:#222222
   classDef service fill:#dbeafe,stroke:#3b82f6,color:#222222
   classDef store fill:#fef3c7,stroke:#d97706,color:#222222
-  class MS,PN external
+  class MS,PS,PN external
   class CL client
   class GW,RS,LS,MW service
   class RD,PG store
@@ -119,8 +120,8 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 
 ## 8. How Each Functional Requirement Works
 **FR1 Fare estimate** (decision 5)
-1. The **Ride Service gets the route's distance and duration** from the **Maps Service** and **reads the market's rate card** from Postgres.
-2. It **computes** `(base + per_km × km + per_minute × min) × surge` and **returns it with a `quote_token`**, signed with a server key, holding quote_id, rider_id, pickup, dropoff, fare and expiry.
+1. The **Ride Service gets the route's distance and duration** from the **Maps Service**, then **the fare** for them from the **Pricing Service**.
+2. It **returns the fare with a `quote_token`**, signed with a server key, holding quote_id, rider_id, pickup, dropoff, fare and expiry.
 
 **FR2 Request a ride** (decisions 3, 5)
 1. The **Ride Service verifies** the token's signature and expiry and **inserts** a `rides` row with status `matching` and `next_check_at = now()`; the insert is the enqueue. A retry hits the unique `quote_id` and **gets the same ride back**.
@@ -186,13 +187,13 @@ The main risk is **two workers or two taps racing for one driver**. Every check 
 | **A push notification is lost or late**, or a worker crashes between commit and sending it. | The offer **expires in 10 s** and goes to the next driver; riders see every change in their **next poll** anyway. Page when push errors > 1% for 5 min. | A second channel for offers (WebSocket, SMS): more to run, for a loss the timeout already covers. |
 | **A Redis shard fails over** (**~6–8 s**: a 5 s node timeout, then the replica is promoted). | Its markets **find no drivers** meanwhile; rides stay `matching` and are retried, and rider maps pause. The promoted replica **already has the locations**, a few seconds old, and **the next pings refresh them**. | The default 15 s node timeout: fewer false failovers on network blips, but ~15–20 s misses the 10 s target. |
 | **The Postgres primary fails over** (~30 s). | **Requests and accepts fail** (CP), and apps **retry with the same token**, which is idempotent. Matching resumes where the rows left it; rider polls continue from replicas. | An asynchronous standby: faster failover, but the last offers or accepts could be lost and double-booked. |
-| **The Maps Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
+| **The Maps or Pricing Service is down.** | **Estimates fail**, so no new rides; rides under way continue. Page when estimate errors > 1% for 2 min. | Estimating from straight-line distance: we'd honor a fare that can be far off. |
 | **A ride is still `matching` 3 min after its request.** | Only possible if **no worker is running**; page on the first one. | — |
 
 **Assumed:** the Postgres primary has a synchronous standby in another zone, Redis shards have replicas, and the API Gateway & LB runs on several instances. If Postgres is fully down, no ride can be requested or matched.
 
 ### Performance
-Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms), so **the naive design meets every target**. The worker's **100 ms poll** bounds the wait between a request and its first offer.
+Each online path is a few in-memory or indexed reads plus at most one Maps call (300 ms) and one Pricing call (100 ms), so **the naive design meets every target**. The worker's **100 ms poll** bounds the wait between a request and its first offer.
 
 ### Scalability
 | Bottleneck | Limit at peak | Resolution |
