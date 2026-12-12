@@ -114,5 +114,5 @@ Reread the doc as a reviewer and fix what breaks the rules above. In particular:
 3. **Entry point:** if an arrow in the diagram goes straight from the client to one of our services, check that it skips the `API Gateway & LB` for a reason, not by oversight.
 4. **Bottlenecks:** go through every component in the diagram and check that it holds at the section 4 peak and data size. Look for hot keys even if the user named none (a stadium letting out, a viral post).
 5. **Clarity:** a newcomer could follow every name and step.
-6. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms), and every latency target is one users would accept, not just one the design meets.
+6. **Consistency:** numbers, limits and claims agree across sections (timeouts vs buffers, targets vs mechanisms).
 7. **Length:** aim for under ~3,000 words, tables, diagrams and folded blocks included. If it's over, cut working, repeats and standard practice. If it's still over, leave it: go past 3,000 rather than cut a key decision, a main flow or a major risk.
