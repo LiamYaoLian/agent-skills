@@ -6,7 +6,7 @@
 - **FR3** The system **matches the ride with a nearby, available driver**, or tells the rider **no driver was found within 2 min**.
 - **FR4** The driver **accepts or declines** the offer **within 10 s**, then **navigates** to the pickup and the drop-off, marking arrived, started and completed.
 - **Assumption:** driver apps send their location **every 4 s** while online.
-- **Assumption:** markets (metro areas) are listed in our `markets` table.
+- **Assumption:** markets (metro areas) and their boundaries are **hard-coded config** that our services load at start.
 - **Assumption:** **one fixed rate** (base, per km, per minute) for every ride, **hard-coded in the Ride Service**: no surge, and no difference by car type.
 - **Assumption:** the driver app gives turn-by-turn directions with a maps SDK, from the pickup and drop-off coordinates we send.
 - **Out of scope:** payments, surge pricing, car types, ratings, shared and scheduled rides, ride history, driver onboarding, cancellation fees, own user/auth.
@@ -76,7 +76,6 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 | Store / table | Fields |
 |---|---|
 | Postgres `rides` | ride_id (PK), quote_id (unique), rider_id (unique while matching or active), market_id, pickup, dropoff, fare, status (matching, accepted, arrived, in_progress, completed, cancelled, no_driver), offered_driver_id (**unique while matching**), offer_expires_at, declined_driver_ids, next_check_at (index while matching), driver_id (**unique while active**), created_at |
-| Postgres `markets` | market_id (PK), boundary |
 | Redis `available_drivers:{market_id}` (geo set) | driver_id, lat, lng; **available drivers only** |
 | Redis `driver_location:{driver_id}` (string, **expires 30 s** after the last ping) | lat, lng, market_id |
 
@@ -89,7 +88,7 @@ flowchart TB
   LS["<b>Location Service</b><br/>records driver locations"]
   MW["<b>Matching Worker</b><br/>finds and offers drivers"]
   RD[("<b>Redis</b><br/>driver locations")]
-  PG[("<b>Postgres</b><br/>rides, markets")]
+  PG[("<b>Postgres</b><br/>rides")]
   MS["<b>Maps Service</b><br/>external, routes<br/>and travel times"]
   PN["<b>APNs / FCM</b><br/>external, push notifications"]
 
