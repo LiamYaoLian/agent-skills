@@ -51,7 +51,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 - `POST /fare-estimates {pickup: location, dropoff: location} -> {fare, currency, quote_token // signed, valid 5 min}`
 
 **Request a ride and follow it (FR2, FR3)**
-- `POST /rides {quote_token} -> {ride_id, status // matching}`: the **same `quote_token` returns the same ride**, so retries are safe.
+- `POST /rides {quote_token} -> {ride_id, status // matching}`: the **same `quote_token` returns the same ride**, so retries are safe; a rider who already has a ride matching or under way gets **409** with its `ride_id`.
 - `GET /rides/{ride_id} -> {status, driver // name, vehicle, location; null until matched}`: **polled every 4 s** until the trip starts.
 
 **Driver location (FR3)**
@@ -59,7 +59,7 @@ Assumed numbers for one country at Uber's size, with expected growth already inc
 
 **Respond and drive (FR4)**
 - Push notification `ride_offer {ride_id, pickup, dropoff, fare, expires_at}`.
-- `POST /rides/{ride_id}/accept -> {pickup, dropoff, rider}`: **409** if the offer expired or is someone else's.
+- `POST /rides/{ride_id}/accept -> {pickup, dropoff, rider}`: **409** if the offer expired, is someone else's, or the driver already has a ride.
 - `POST /rides/{ride_id}/decline -> 204`
 - `POST /rides/{ride_id}/status {status // arrived, in_progress, completed} -> 204`: **409** unless it follows the current status.
 
@@ -124,7 +124,7 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 2. It **computes** `base + per_km × km + per_minute × min` and **returns the fare with a `quote_token`**, signed with a server key, holding quote_id, rider_id, pickup, dropoff, fare and expiry.
 
 **FR2 Request a ride** (decisions 3, 5)
-1. The **Ride Service verifies** the token's signature and expiry and **inserts** a `rides` row with status `matching` and `next_check_at = now()`; the insert is the enqueue. A retry hits the unique `quote_id` and **gets the same ride back**.
+1. The **Ride Service verifies** the token's signature and expiry and **inserts** a `rides` row with status `matching` and `next_check_at = now()`; the insert is the enqueue. A retry hits the unique `quote_id` and **gets the same ride back**; a new quote from a rider who already has a ride hits the `rider_id` index and gets **409** (the error names which index).
 
 **Driver locations** (decisions 2, 4), which FR3 and FR4 read
 1. The **Location Service** maps each ping to its market and, in one pipelined round trip, **`SET`s `driver_location`** with a 30 s expiry and **`GEOADD`s** the driver to `available_drivers` if `available`, else **`ZREM`s** it.
@@ -132,12 +132,12 @@ Green: client. Blue: our services. Yellow: stores. Gray: external, owned by anot
 **FR3 Match with a driver** (decisions 1, 2, 3, 4)
 1. A **Matching Worker opens a transaction** and **locks due rides** (`WHERE status = 'matching' AND next_check_at <= now() FOR UPDATE SKIP LOCKED`), so no two workers take the same one.
 2. It **searches a Redis replica** with `GEOSEARCH available_drivers:{market} FROMLONLAT … BYRADIUS 3 km ASC COUNT 20`, **skipping** drivers who declined this ride or haven't pinged for 30 s. If none is left, it **sets `next_check_at`** 2 s ahead, **doubling on each empty search up to 10 s** but never past the 2 min deadline, and commits.
-3. It **records the offer** to the nearest one (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`) and **commits**; if that driver already has an open offer, the **unique index rejects it** (in a savepoint) and the worker tries the next.
+3. It **records the offer** to the nearest one (`offered_driver_id`, `offer_expires_at = now() + 10 s`, `next_check_at = offer_expires_at`) and **commits**; if that driver already has an open offer, the **unique index rejects it** (in a savepoint) and the worker tries the next; if all 20 are taken, it **backs off as on an empty search**.
 4. **After the commit**, it **sends the `ride_offer`** to the driver's phone as a **push notification** through **APNs/FCM**.
 5. When the offer expires, a worker **locks the ride again**, adds the driver to `declined_driver_ids` and **offers the next one**; 2 min after the request it **sets `no_driver`** and notifies the rider.
 
 **FR4 Accept, decline, drive** (decisions 1, 4)
-1. On accept, the **Ride Service runs** `UPDATE rides SET driver_id = $d, status = 'accepted' WHERE ride_id = $r AND status = 'matching' AND offered_driver_id = $d AND offer_expires_at > now()`; **0 rows means 409**. If the unique index on active `driver_id` blocks it (the driver already has a ride), it also **clears the offer as on a decline**, so the next driver gets it at once.
+1. On accept, the **Ride Service runs** `UPDATE rides SET driver_id = $d, status = 'accepted' WHERE ride_id = $r AND status = 'matching' AND offered_driver_id = $d AND offer_expires_at > now()`; **0 rows means 409**. If the unique index on active `driver_id` rejects it (the driver already has a ride), it returns **409** and **clears the offer as on a decline**, so the next driver gets it at once.
 2. It **removes the driver from `available_drivers`**, **notifies the rider**, and returns pickup and drop-off for the app's navigation. The driver app then **pings `available: false`**.
 3. The **rider app polls `GET /rides/{ride_id}`**, which the **Ride Service reads** from a **Postgres replica** plus the driver's `driver_location` in Redis.
 4. On decline, the **Ride Service clears the offer**, adds the driver to `declined_driver_ids` and **sets `next_check_at = now()`**, so a worker offers the next driver at once.
@@ -169,14 +169,14 @@ Postgres is decisions 1 and 3, Redis decision 2, HTTP with push decision 4. The 
 </details>
 
 ### Correctness: no double booking, fare as quoted, no stuck request (decisions 1–5)
-The main risk is **two workers or two taps racing for one driver**. Every check uses **Postgres's clock and unique indexes**, so no race depends on app or server timing.
+The main risk is **two workers or two taps racing for one driver**. Every check uses **Postgres's clock and unique indexes**, so no race depends on app or server timing. A unique-index rejection is **never retried as is**: it means another request got there first, so the caller moves on (next driver, existing ride, or 409).
 
 | Issue | Resolution | Not chosen, and why |
 |---|---|---|
 | **Two workers pick the same nearest driver** for different rides. | The **unique index on `offered_driver_id`** lets one offer through; the other worker **takes its next candidate**. | Marking drivers busy in Redis first: a second copy that can disagree with Postgres. |
 | **The accept arrives just as the offer expires.** | The accept and the re-offer both **compare `offer_expires_at` with Postgres's `now()`**, so **exactly one wins**. | App or server clocks: skewed by seconds. |
-| **A driver accepts two rides** (two devices, stale app). | The **unique index on active `driver_id`** rejects the second: **409**. | — |
-| **The rider taps twice, or the app retries.** | The **unique `quote_id`** returns the existing ride. A rider can also have **only one ride under way**. | An idempotency key table: the quote already identifies the request. |
+| **A driver accepts two rides** (two devices, stale app). | The **unique index on active `driver_id`** rejects the second: **409**, and that offer **goes to the next driver** at once. | — |
+| **The rider taps twice, or the app retries.** | The **unique `quote_id`** returns the existing ride. A new quote while a ride is matching or under way gets **409** from the `rider_id` index. | An idempotency key table: the quote already identifies the request. |
 | **The client sends a different fare**, or travel time changes after the quote. | The fare comes **only from the signed token**; a bad or expired one gets **400**, and the app re-estimates. | — |
 
 **Failures: no stuck request.** Here the main risk is **a ride left in `matching` with nobody working on it**. Each step is **one transaction**, so a failed step leaves nothing half-written and the ride is due again at once.
