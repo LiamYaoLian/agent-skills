@@ -32,7 +32,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
 - **Split a file or class** when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
 - **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
-- **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet, no pieces that are always read and changed together. A small script can stay in one file.
+- **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet.
 - No hidden side effects: the name or signature reveals writes, I/O and mutation.
 - No hardcoded values that differ by environment or tenant (URLs, IDs, limits): put them in config. A value with a business meaning gets a named constant, defined once. Other literals can stay inline.
 - Don't build on deprecated code. When deprecating, annotate it and name the replacement.
