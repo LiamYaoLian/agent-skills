@@ -1,6 +1,6 @@
 ---
 name: code-guardrails
-description: Guardrails for writing and reviewing code. Checks the basics on every change, and risk areas (concurrency, failures, migrations, security, privacy…) only when the diff touches them. Use when implementing a feature, fixing a bug, refactoring, preparing a PR, or reviewing a diff or PR.
+description: Guardrails for writing and reviewing code. Checks the basics on every change, and risk areas (concurrency, failures, migrations, security, compliance…) only when the diff touches them. Use when implementing a feature, fixing a bug, refactoring, preparing a PR, or reviewing a diff or PR.
 ---
 
 # Code Guardrails
@@ -57,7 +57,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 | **Data copies:** keeps the same data in more than one place | One source of truth; the copy still converges when events are lost, repeated, late or out of order, including deletes; drift is found and repaired, by a reconciliation job or by an alert. A copy that expires or is rebuilt regularly doesn't need this |
 | **Rollout risk:** any new change | Backward and forward compatible; expand, migrate, contract; no long locks or downtime; backfill is throttled and can resume; feature flag, downgrade, rollback steps; observability (metrics, alerts; logs and traces show why) |
 | **Performance and resources:** queries or loads data that can grow, or opens connections or files | N+1 queries, missing index; bounded memory, batch and page size; concurrency limits low enough that one caller or tenant can't use up a shared resource, high enough not to become the bottleneck; connections and files closed |
-| **Security and privacy:** handles untrusted input, permissions, secrets or new personal data, adds a dependency, or weakens a protection | Injection; authorization on the specific object, not just login; no secrets or personal data in code or logs; dependency is trusted and maintained; personal data: collect only what is needed, and follow the project's policy on access, retention and deletion (existing fields merely passing through don't count); if a protection is removed, what remains covers every case it did |
+| **Security and compliance:** handles untrusted input, permissions, secrets or new personal data, adds a dependency, or weakens a protection | Injection; authorization on the specific object, not just login; no secrets or personal data in code or logs; dependency is trusted and maintained; personal data: collect only what is needed, and follow the project's policy on access, retention and deletion (existing fields merely passing through don't count); if a protection is removed, what remains covers every case it did |
 
 ## 4. When writing code
 1. Before coding, note which risk checks are triggered and design for them.
