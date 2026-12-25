@@ -34,7 +34,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
 - **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet.
 - No hidden side effects: the name or signature reveals writes, I/O and mutation.
-- No hardcoded values that differ by environment or tenant (URLs, IDs, limits): put them in config. A value with a business meaning gets a named constant, defined once. Other literals can stay inline.
+- No hardcoded values that vary: put them in config. A value with a business meaning gets a named constant, defined once. Other literals can stay inline.
 - Don't build on deprecated code. When deprecating, annotate it and name the replacement.
 
 **Readability**
