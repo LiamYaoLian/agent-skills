@@ -21,6 +21,8 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 **Correctness**
 - Does it do what was intended?
 - Edge cases: empty, null, boundary and invalid input; illegal state transitions; in a UI, the loading, empty and error states.
+- Numbers: money and other exact amounts use decimals or integer minor units (cents), never floating point; floats are compared with a tolerance, not `==`; rounding is explicit.
+- No state leaks from one call to the next: no mutable default arguments (Python's `tags=[]` is one list shared by every call), and no per-call data kept in global, static or singleton fields.
 - Errors are handled or passed on with their context: never swallowed, or hidden behind a default value that looks like success.
 - Is everything that depends on the changed behavior updated too: callers, consumers, config, docs?
 
@@ -32,6 +34,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
 - **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet, no pieces that are always read and changed together. A small script can stay in one file.
 - No hidden side effects: the name or signature reveals writes, I/O and mutation.
+- No hardcoded values that differ by environment or tenant (URLs, IDs, limits): put them in config. A value with a business meaning gets a named constant, defined once. Other literals can stay inline.
 - Don't build on deprecated code. When deprecating, annotate it and name the replacement.
 
 **Readability**
