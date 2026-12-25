@@ -19,6 +19,7 @@ Fill in the template: phrases, not paragraphs, two pages at most. Ask for missin
 - **Phases:** drop those that don't apply from both the RACI and the Timeline; overlap what can run in parallel.
 - **Tasks:** riskiest first, at most a week each. Break down only the work before the next approval; the rest may still change.
 - **Dates:** exact up to the next approval, a rough range after it. Update them after each approval. If the plan misses the deadline, propose cutting scope.
+- **Risks:** at most five, worst first, each specific to this project: "vendor API caps at 100 req/s", not "delays". Each has one owner and a sign you can watch for. Test a high risk early, in the spike or the first tasks. Review weekly; once it happens, move it to Status as a blocker.
 - **Changes:** changing anything already approved needs re-approval.
 - **Status:** update weekly, newest on top. Report a slip as soon as it is known.
 
@@ -36,7 +37,7 @@ On <target>, <customer> can **<do what>**, so that **<benefit>**. Before, <pain>
 - Simpler option? **<option>**, not enough because <reason>
 - Achievable? **<yes / only if…>**: <people, time, other teams>
 - Out of scope? **<items>**
-- Biggest risk? **<risk>** → <plan>
+- Biggest risk? **<risk 1 from section 7>** → <plan>
 
 <details>
 <summary>More FAQ: <topics></summary>
@@ -114,7 +115,21 @@ R = does it, A = owns the result (one per row), C = consulted before, I = told a
 | Rollout | <engineer / SRE> | <est. range> | 1% → 10% → **100%** |
 | Review | <lead> | <est. range> | Section 3 measured, lessons shared |
 
-## 7. Status
+## 7. Risks
+Level = likelihood × impact: 🔴 likely and moves the date, scope or a metric · 🟡 one of the two · 🟢 neither, just watch
+
+| # | Risk: if <cause>, then <impact> | Level | Prevent (now) | If it happens | Warning sign | Owner |
+|---|---|---|---|---|---|---|
+| 1 | If **<cause>**, then <date, scope or metric hit> | 🔴/🟡/🟢 | <action, task # in section 5> | **<fallback>** | <signal, or "by <date>"> | **<name>** |
+
+<details>
+<summary>Closed or accepted risks: <topics></summary>
+
+- **<risk>:** <closed because… / accepted by <name>, <date>>
+
+</details>
+
+## 8. Status
 🟢 on track · 🟡 at risk, with a plan to recover · 🔴 will miss the date or scope, or needs a decision
 **Escalate** to the A in section 2 when a blocker **could move a date** or the team can't solve it alone; 🔴 → right away
 
