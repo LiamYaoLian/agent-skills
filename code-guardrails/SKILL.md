@@ -15,22 +15,22 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 
 **Scope**
 - One purpose per PR. Move refactoring to its own PR unless it is tiny.
-- Build only what is needed now: no speculative options, layers or abstractions.
+- Build only the behavior needed now, not options for a possible future.
+- No unrelated edits, dead code or debugging leftovers.
 
-**Correctness** (one request, nothing failing)
+**Correctness**
 - Does it do what was intended?
-- Edge cases: empty, null, boundary and invalid input; illegal state transitions.
+- Edge cases: empty, null, boundary and invalid input; illegal state transitions; in a UI, the loading, empty and error states.
+- Errors are handled or passed on with their context: never swallowed, or hidden behind a default value that looks like success.
 - Is everything that depends on the changed behavior updated too: callers, consumers, config, docs?
 
 **Design**
+- Reuse what the repo already has before writing a new helper, type or component.
 - High cohesion, low coupling. Callers don't need to know internals.
-- **Layers:** keep these responsibilities apart, using the repo's own structure and names if it has them:
-  - Entry point (HTTP handler, UI, CLI): parse input, call a service, format output. No business rules.
-  - Service: runs one use case, start to finish, including the transaction.
-  - Domain: business rules and state transitions, with no HTTP or SQL. Put rules on the domain object when it has invariants to protect; for simple CRUD, plain data plus a service is enough.
-  - Data access and external clients: queries and remote calls only.
-- **Split** when one file or class mixes these responsibilities, a business rule can't be tested without a database or HTTP, or the file covers several topics that change separately. A long file is a signal to check for this: split it by topic, not into arbitrary pieces.
-- **Don't split** to add a layer that only forwards calls, an interface nobody needs yet, or a file for one tiny helper, or when the pieces would always be read and changed together. A small script can stay in one file.
+- **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
+- **Split a file or class** when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
+- **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
+- **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet, no pieces that are always read and changed together. A small script can stay in one file.
 - No hidden side effects: the name or signature reveals writes, I/O and mutation.
 - Don't build on deprecated code. When deprecating, annotate it and name the replacement.
 
@@ -38,26 +38,26 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - Follow the repo's conventions first, then the Google style guide. Leave formatting to the linter.
 - Names explain themselves. Comments say why, not what, except for complex algorithms and regexes.
 - Return early, keep nesting shallow. Order functions from high level to low level.
-- **Extract a function only if it saves the reader a jump:** its name tells them enough to skip the body, or it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller, or a chain of functions that only pass arguments along.
 
 **Tests**
 - Would the test fail if the behavior broke?
 - Cover the new behavior, its important edge cases and failure paths, and the bug being fixed.
+- No test deleted or loosened just to make it pass.
 - Not flaky: no dependence on real time, ordering, network or shared state.
 
 ## 3. Risk checks: only when triggered
 
 | Trigger: the change… | Check |
 |---|---|
-| **Concurrency:** touches state that several threads, requests or workers can change | Race conditions (check-then-act, lost update); lock scope, order and release on every path; deadlock, starvation |
-| **Partial failure:** adds or changes a call to another service, a queue, or a write in several steps | Timeout; retry only transient errors, with backoff, jitter and a limit, then dead-letter; idempotent if it can run twice; transaction boundaries, and no remote call inside a transaction; circuit breaker or fallback if the dependency can drag this service down |
-| **Duplicated data:** keeps the same fact in two systems, or moves money | Which one is the source of truth; how drift is detected and repaired (reconciliation) |
-| **Compatibility:** changes a DB schema, API, event, or data and defaults already saved for users | Old and new versions run together during deploy: expand, migrate, contract; DDL lock time, online index build; backfill in throttled batches; existing data and users get the new behavior as intended; rollback works |
-| **Production behavior:** adds or changes a critical path, or is risky to release | Feature flag or another quick way off; logs, metrics or traces that would reveal it failing |
-| **Scale:** queries, loops over or loads data that grows, or opens connections or files | N+1 queries, missing index; bounded memory, batch and page size; connections and files closed |
+| **Concurrency:** touches state that several threads, requests or workers can change | Race conditions (check-then-act, lost update); locks taken in a consistent order (deadlock), kept narrow and brief (contention, starvation: lock the row, not the table) and released on every path |
+| **Partial failure:** adds or changes a call to another service, a queue, or a write in several steps | Timeout; bounded retries with backoff and jitter, for transient errors only, then dead-letter; idempotent if it can run twice; what must commit together does, with no remote call inside the transaction; fallback or circuit breaker if the dependency can drag this service down |
+| **Data sync:** copies data to another store or system (CDC, events, dual write, cache) | One source of truth; the copy still converges when events are lost, repeated, late or out of order, including deletes; a reconciliation job finds and repairs drift, and alerts on it. A copy that expires or is rebuilt regularly doesn't need reconciliation |
+| **Compatibility:** changes an interface others use (API, event) or the shape or meaning of stored data (schema, saved settings) | Backward: new code handles existing clients and data saved before the change. Forward: old code handles what new code writes, during a rolling deploy or after a rollback |
+| **Data migration:** runs DDL or a backfill on existing data | Expand, migrate, contract; no long locks or downtime; backfill is throttled and can resume |
+| **Operability:** adds an endpoint, job, consumer or external call, or replaces how a live feature works | New: the team learns of errors, slowness or a job that stopped running before users report it (metric and alert; existing shared monitoring counts), and logs or traces show why. Replaced: it can be switched back without a redeploy (feature flag) |
+| **Performance and resources:** queries or loads data that can grow, or opens connections or files | N+1 queries, missing index; bounded memory, batch and page size; connections and files closed |
 | **Security:** handles untrusted input, permissions, secrets, or adds a dependency | Injection; authorization on the specific object, not just login; no secrets in code or logs; dependency is trusted and maintained |
 | **Privacy:** newly collects, stores, logs or shares personal data | Collect only what is needed; keep it out of logs; access, retention and deletion follow the project's policy. Merely passing through existing fields doesn't trigger this |
-| **UI:** changes what users see or do | Loading, empty and error states |
 
 ## 4. When writing code
 1. Before coding, note which risk checks are triggered and design for them.
