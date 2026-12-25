@@ -19,7 +19,7 @@ Fill in the template: phrases, not paragraphs, two pages at most. Ask for missin
 - **Phases:** drop those that don't apply from both the RACI and the Timeline; overlap what can run in parallel.
 - **Tasks:** riskiest first, at most a week each. Break down only the work before the next approval; the rest may still change.
 - **Dates:** exact up to the next approval, a rough range after it. Update them after each approval. If the plan misses the deadline, propose cutting scope.
-- **Risks:** worst first, each specific to this project: "vendor API caps at 100 req/s", not "delays". Each has one owner and a sign you can watch for. Test a high risk early, in the spike or the first tasks. Review weekly; once it happens, move it to Status as a blocker.
+- **Risks:** worst first, each specific to this project: "vendor API caps at 100 req/s", not "delays". Test a high risk early, in the spike or the first tasks. Review weekly; once it happens, move it to Status as a blocker.
 - **Changes:** changing anything already approved needs re-approval.
 - **Status:** update weekly, newest on top. Report a slip as soon as it is known.
 
@@ -118,9 +118,9 @@ R = does it, A = owns the result (one per row), C = consulted before, I = told a
 ## 7. Risks
 Level = likelihood × impact: 🔴 likely and moves the date, scope or a metric · 🟡 one of the two · 🟢 neither, just watch
 
-| # | Risk: if <cause>, then <impact> | Level | Prevent (now) | If it happens | Warning sign | Owner |
-|---|---|---|---|---|---|---|
-| 1 | If **<cause>**, then <date, scope or metric hit> | 🔴/🟡/🟢 | <action, task # in section 5> | **<fallback>** | <signal, or "by <date>"> | **<name>** |
+| # | Risk: if <cause>, then <impact> | Level | Prevent (now) | If it happens | Warning sign | Owner | Tell stakeholders? |
+|---|---|---|---|---|---|---|---|
+| 1 | If **<cause>**, then <date, scope or metric hit> | 🔴/🟡/🟢 | <action, task # in section 5> | **<fallback>** | <signal, or "by <date>"> | **<name>** | <no / yes: who, by when> |
 
 <details>
 <summary>Closed or accepted risks: <topics></summary>
