@@ -15,7 +15,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 
 **Scope**
 - One purpose per PR. Move refactoring to its own PR unless it is tiny.
-- Build only the behavior needed now, not options for a possible future.
+- YAGNI: build only the behavior needed now, not options for a possible future.
 - No unrelated edits, dead code or debugging leftovers.
 
 **Correctness**
@@ -27,12 +27,19 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - Is everything that depends on the changed behavior updated too: callers, consumers, config, docs?
 
 **Design**
-- Reuse what the repo already has before writing a new helper, type or component.
-- High cohesion, low coupling. Callers don't need to know internals.
+- **KISS:** the simplest design that meets the need. The principles below serve that; don't add structure just to satisfy one.
+- **DRY:** reuse what the repo already has before writing a new helper, type or component, and keep each rule in one place. Code that only looks alike can stay separate.
+- **Modularity:** high cohesion, low coupling. Callers don't need to know internals, and a unit talks only to its direct collaborators, not to what lies behind them (Law of Demeter).
 - **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
-- **Split a file or class** when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
+- **Split a file or class** (single responsibility) when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
 - **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
-- **Keep the rest together:** no layers or functions that only pass things along, no interface nobody needs yet.
+- **Keep the rest together:** no layers or functions that only pass things along, no interface without a current need, such as a second implementation or a test double.
+- **Abstractions**, where there is a need for them:
+  - Open-closed: when variants keep being added, a new one is new code, not another edit to working code.
+  - Liskov substitution: a subclass keeps its parent's contract, so it works wherever the parent does.
+  - Interface segregation: clients don't depend on methods they don't use.
+  - Dependency inversion: business rules depend on abstractions, not on database or HTTP details; dependencies are injected.
+  - Composition over inheritance.
 - No hidden side effects: the name or signature reveals writes, I/O and mutation.
 - No hardcoded values that vary: put them in config. A value that has a business meaning, or is repeated with the same meaning, gets a named constant, defined once. Other literals can stay inline.
 - Don't build on deprecated code. When deprecating, annotate it and name the replacement.
