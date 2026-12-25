@@ -27,8 +27,8 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - Is everything that depends on the changed behavior updated too: callers, consumers, config, docs?
 
 **Design**
-- **KISS:** the simplest design that meets the need. The principles below serve that; don't add structure just to satisfy one.
-- **DRY:** reuse what the repo already has before writing a new helper, type or component, and keep each rule in one place. Code that only looks alike can stay separate.
+- **KISS:** the simplest design that meets the need wins over any principle below.
+- **DRY:** reuse what the repo already has; keep each rule in one place. Code that only looks alike can stay separate.
 - **Modularity:** high cohesion, low coupling. Callers don't need to know internals, and a unit talks only to its direct collaborators, not to what lies behind them (Law of Demeter).
 - **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
 - **Split a file or class** (single responsibility) when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
