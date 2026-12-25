@@ -69,7 +69,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 **Report a finding only if** you can point to the line and say what input or situation leads to what bad result (for design and readability: what it makes harder). Verify it in the code first. If it depends on something you can't see, ask it as a question. Leave out personal taste, and problems that were there before unless this change makes them worse.
 
 Order findings by severity:
-- **Blocker:** unsafe to deploy, wrong result, data loss, or a security hole that is realistic to exploit and does serious harm.
+- **Blocker:** unsafe to deploy, because it gives wrong results, loses data, causes an outage, or opens a security hole that is realistic to exploit and does serious harm.
 - **Should fix:** a real cost soon, but safe to merge with a follow-up. Includes security holes that are hard to exploit or do little harm.
 - **Nit:** optional; at most 3.
 
