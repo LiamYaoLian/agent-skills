@@ -11,6 +11,9 @@ Fill in the template: phrases, not paragraphs, two pages at most. Ask for missin
   - **Benefit → metric:** if the press release says "refunds arrive faster", the metric is refund time, not number of refund requests.
   - **Promise → acceptance criterion:** each thing the press release says a user can do has one.
   - **User flow → acceptance criterion:** each step, and each way it can fail, has one.
+- **Achievable?** Check people, skills, time, and that other teams have agreed to their part. If not, cut scope or move the date.
+- **Simpler?** Look for a smaller scope, an existing tool or a process change that reaches the same metric. If one does, propose it first.
+- Check both before the requirement approval, and again before the design approval.
 - **Bold** only what a reviewer must check, at most two keywords per line.
 - **Fold** only what a reviewer can skip and still approve. If unsure, don't fold. Drop empty folds.
 - **Phases:** drop those that don't apply from both the RACI and the Timeline; overlap what can run in parallel.
@@ -30,6 +33,8 @@ Fill in the template: phrases, not paragraphs, two pages at most. Ask for missin
 On <target>, <customer> can **<do what>**, so that **<benefit>**. Before, <pain>.
 - Why now? **<reason>**
 - Approach? **<choice, or "decided by spike">**, not <rejected option>, because <reason>
+- Simpler option? **<option>**, not enough because <reason>
+- Achievable? **<yes / only if…>**: <people, time, other teams>
 - Out of scope? **<items>**
 - Biggest risk? **<risk>** → <plan>
 
@@ -100,7 +105,7 @@ R = does it, A = owns the result (one per row), C = consulted before, I = told a
 | Acceptance criteria | <PM> | <start–end> | Drafted from the scope and user flow |
 | 🚦 Requirement approval | **<approver>** | **<date>** | **Success metrics, scope, user flow and acceptance criteria agreed in writing** by everyone named in section 4 |
 | System design | <engineer> | <est. range> | Doc ready for review |
-| 🚦 Design approval | **<approver>** | <est. range> | Approved, open questions closed |
+| 🚦 Design approval | **<approver>** | <est. range> | Achievable, no simpler design meets the targets, open questions closed |
 | Implementation | <engineer> | <est. range> | Feature complete behind a flag |
 | Testing | <QA / engineer> | <est. range> | Section 4 passes and **design doc targets met** (speed, load, uptime setup) |
 | Compliance / security review | <reviewer> | <est. range> | Approved in writing, or "not applicable" confirmed by <name> |
