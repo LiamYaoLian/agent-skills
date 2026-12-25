@@ -52,7 +52,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 
 | Trigger: the change… | Check |
 |---|---|
-| **Concurrency:** touches state that several actors can change | Race conditions (check-then-act); deadlock; locks are narrow, brief and always released |
+| **Concurrency:** touches state that several actors can change | Race conditions (check-then-act); deadlock; starvation; locks are narrow, brief and always released |
 | **Partial failure:** adds or changes a call to another component, or a write in several steps | Timeout; bounded retries with backoff and jitter, for transient errors only, then dead-letter; idempotent if it can run twice; what must commit together does, with no remote call inside the transaction; fallback or circuit breaker if the dependency can drag this service down |
 | **Data copies:** keeps the same data in more than one place | One source of truth; the copy still converges when events are lost, repeated, late or out of order, including deletes; drift is found and repaired, by a reconciliation job or by an alert. A copy that expires or is rebuilt regularly doesn't need this |
 | **Rollout risk:** any new change | Backward and forward compatible; expand, migrate, contract; no long locks or downtime; backfill is throttled and can resume; feature flag, downgrade, rollback steps; observability (metrics with purpose; alerts with a runbook; logs and traces show why) |
