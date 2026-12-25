@@ -27,7 +27,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - Is everything that depends on the changed behavior updated too: callers, consumers, config, docs?
 
 **Design**
-- **KISS:** the simplest design that meets the need wins over any principle below.
+- **KISS:** prefer the simplest design that meets the need.
 - **DRY:** reuse what the repo already has; keep each rule in one place. Code that only looks alike can stay separate.
 - **Modularity:** high cohesion, low coupling. Callers don't need to know internals, and a unit talks only to its direct collaborators, not to what lies behind them (Law of Demeter).
 - **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
