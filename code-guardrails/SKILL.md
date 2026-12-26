@@ -15,7 +15,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 
 **Scope**
 - One purpose per PR. Move refactoring to its own PR unless it is tiny.
-- YAGNI: build only the behavior needed now, not options for a possible future.
+- YAGNI: build only the behavior needed now, not options for a possible future. Exception: decisions that are hard to reverse (section 3). There, keep the way out open, but still don't build the future feature.
 - No unrelated edits, dead code or debugging leftovers.
 
 **Correctness**
@@ -58,6 +58,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 | **Partial failure:** calls another component, or writes in several steps | Timeout; bounded retries with backoff and jitter, for transient errors only, then dead-letter; idempotent if it can run twice; what must commit together does, with no remote call inside the transaction; fallback or circuit breaker if the dependency can drag this service down |
 | **Data copies:** keeps the same data in more than one place | One source of truth; copies eventually reflect updates and deletes, even if messages are lost, duplicated or out of order; where a lasting mismatch would matter, a reconciliation job or alert catches it |
 | **Rollout risk:** any new change | Backward and forward compatible; expand, migrate, contract; no long locks or downtime; backfill is throttled and can resume; feature flag, downgrade, rollback steps; observability (metrics with purpose; alerts with a runbook; logs and traces show why) |
+| **Hard to reverse:** creates something others will depend on or that keeps accumulating, so undoing it later takes a migration or coordination, not just a code change (e.g. a public API, stored data, a new system or vendor) | Someone needs it now; it is the smallest commitment that meets that need; its cost stays acceptable as usage grows; there is a way to change, clean up and retire it |
 | **Performance and resources:** queries or loads data that can grow, or opens connections or files | N+1 queries, missing index; bounded memory, batch and page size; concurrency limits low enough that one caller or tenant can't use up a shared resource, high enough not to become the bottleneck; connections and files closed |
 | **Security and compliance:** handles untrusted input, permissions, secrets or new personal data, adds a dependency, or weakens a protection | Injection; authorization on the specific object; no secrets or personal data in code or logs; dependency is trusted and maintained; personal data: collect only what is needed, and follow the project's policy on access, retention and deletion |
 
