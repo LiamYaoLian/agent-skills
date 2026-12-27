@@ -31,6 +31,7 @@ Read the change's intent (request, PR description, ticket) and enough surroundin
 - **DRY:** reuse what the repo already has; keep each rule in one place. Code that only looks alike can stay separate.
 - **Modularity:** high cohesion, low coupling. Callers don't need to know internals, and a unit talks only to its direct collaborators, not to what lies behind them (Law of Demeter).
 - **Layers** (follow the repo's own if it has them): entry point translates input and output; service runs the use case; domain holds business rules, free of HTTP and SQL; data access only queries and calls. Simple CRUD doesn't need a domain model.
+- **ORM by default:** access the database through an ORM, inside the data access layer. Raw SQL only where the ORM can't express the query or is measurably too slow: keep it in that layer, parameterized, with a comment saying why. Migrations may be plain SQL.
 - **Split a file or class** (single responsibility) when it mixes these layers, when a business rule can't be tested without a database or HTTP, or when it covers several topics that change separately. A long file is a signal to check for this.
 - **Extract a function** when its name lets the reader skip the body, or when it is reused, hides real complexity, or needs its own test. Otherwise inline it, especially a one-to-three-line helper with a single caller: each needless jump slows the reader down.
 - **Keep the rest together:** no layers or functions that only pass things along, no interface without a current need.
