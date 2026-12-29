@@ -13,7 +13,10 @@ Work in this order:
 
 ## 1. Will someone pay?
 - **Name the payer**, not only the user: a specific role in a specific situation, not "small businesses".
-- **Pain:** what goes wrong, how often, and what it costs them in money, time or risk. If the total cost is small, they won't pay; rare but very costly still counts.
+- **Pain:** what goes wrong, how often, and what it costs them. What counts as strong enough depends on the payer:
+  - **Consumer:** frequent or urgent, and felt personally: time, stress, health, money. A strong want (fun, status, belonging) counts too. Compare the price with what they already spend on it.
+  - **Small business:** lost sales, cash flow or the owner's own hours. The owner decides fast, but needs to see the payoff within weeks and set it up without help.
+  - **Enterprise:** revenue, cost or risk (compliance, security, outages) big enough that someone with a budget is judged on it. Rare but very costly counts. Name the user, the budget owner and who can block it (security, legal, procurement).
 - **Today's alternative:** what they use now, including a spreadsheet or nothing, and **why it can't fix the pain**. "Ours is nicer" is not a reason. If it is good enough, or could easily be made so, stop here.
 - **Worth switching:** the gain must clearly beat the cost of moving (data, training, habit, risk).
 - **Evidence, strongest first:** paid > signed or pre-ordered > changed behavior > said they would. "They liked it" is not evidence.
@@ -59,7 +62,7 @@ Test: **a well-funded competitor copies every feature in six months. Why do cust
 **Verdict:** build / test first / change / don't build, because **<reason>**
 **Biggest unknown:** <guess that would flip the verdict>
 
-**Payer:** <role + situation>
+**Payer:** <consumer / small business / enterprise> · <role + situation> · <enterprise: who can block it>
 **Pain:** <what goes wrong> · <how often> · <cost to them>
 **Today they use:** <alternative>, not enough because **<reason>**
 **We win on:** <one thing>, worth switching because <gain vs. cost of moving>
