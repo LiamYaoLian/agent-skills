@@ -14,7 +14,7 @@ Work in this order:
 ## 1. Will someone pay?
 - **Name the payer**, not only the user: a specific role in a specific situation, not "small businesses".
 - **Pain:** what goes wrong, how often, and what it costs them. What counts as strong enough depends on the payer:
-  - **Consumer:** frequent or urgent, and felt personally: time, stress, health, money. A strong want (fun, status, belonging) counts too. Compare the price with what they already spend on it.
+  - **Consumer:** frequent or urgent, and it hurts their own life. Usually easiest to sell first: costs them money or income, harms health, wastes time, causes stress. A strong want (fun, status, belonging) counts too. What they already spend on it matters more than this order; compare the price with that.
   - **Small business:** lost sales, cash flow or the owner's own hours. The owner decides fast, but needs to see the payoff within weeks and set it up without help.
   - **Enterprise:** revenue, cost or risk (compliance, security, outages) big enough that someone with a budget is judged on it. Rare but very costly counts. Name the user, the budget owner and who can block it (security, legal, procurement).
 - **Today's alternative:** what they use now, including a spreadsheet or nothing, and **why it can't fix the pain**. "Ours is nicer" is not a reason. If it is good enough, or could easily be made so, stop here.
